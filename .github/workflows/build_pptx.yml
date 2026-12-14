@@ -1,0 +1,40 @@
+name: Build Math Quiz PPTX from JSON
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'de_mau/**/*.json'
+      - 'pptx_core.py'
+      - 'build_from_json.py'
+  workflow_dispatch:
+
+jobs:
+  build-pptx:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Generate PPTX files from JSON
+        run: python build_from_json.py
+
+      - name: Upload generated PPTX artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: math-quiz-pptx-files
+          path: output_pptx/*.pptx
+          if-no-files-found: warn
+          retention-days: 30
