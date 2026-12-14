@@ -56,8 +56,9 @@ Yêu cầu định dạng nghiêm ngặt:
      "solution": "Lời giải chi tiết từng bước bằng tiếng Việt, mỗi bước xuống dòng bằng \\n."
    }
 3. Toàn bộ công thức toán học, biến số ($x$, $y$, $A$, $B$, $C$), phân số ($\\frac{a}{b}$), số mũ ($x^2$), góc ($\\widehat{ABC}$), song song ($\\parallel$), vuông góc ($\\perp$), tam giác ($\\triangle ABC$) PHẢI đặt trong cặp dấu `$ ... $`.
-4. Trong `options`, KHÔNG ghi lặp lại tiền tố "A.", "B.", "C.", "D." ở đầu chuỗi.
-5. `correct_idx` là số nguyên từ 0 đến 3 tương ứng A=0, B=1, C=2, D=3. Hãy tự giải chính xác từng câu để điền `correct_idx` và `solution`.
+4. Không đặt chữ tiếng Việt có dấu bên trong cặp dấu `$ ... $`.
+5. Trong `options`, KHÔNG ghi lặp lại tiền tố "A.", "B.", "C.", "D." ở đầu chuỗi.
+6. `correct_idx` là số nguyên từ 0 đến 3 tương ứng A=0, B=1, C=2, D=3. Hãy tự giải chính xác từng câu để điền `correct_idx` và `solution`.
 """
 
     response = client.models.generate_content(
@@ -79,7 +80,7 @@ Yêu cầu định dạng nghiêm ngặt:
         raise ValueError("Kết quả trả về không phải danh sách câu hỏi JSON.")
 
     results = []
-    for idx, item in enumerate(parsed, start=1):
+    for item in parsed:
         opts = item.get("options", [])
         if len(opts) != 4:
             continue
@@ -167,40 +168,55 @@ def import_questions_json(raw_json: str) -> list[dict]:
     return loaded
 
 
+def clean_tex_for_matplotlib(tex: str) -> str:
+    """Chuyển các lệnh LaTeX mở rộng sang cú pháp mathtext chuẩn của matplotlib."""
+    tex = re.sub(r"\\mathbb\{([A-Za-z])\}", r"\\mathbf{\1}", tex)
+    tex = tex.replace(r"\dfrac", r"\frac").replace(r"\tfrac", r"\frac")
+    tex = re.sub(r"\\(?:text|mbox)\{([A-Za-z0-9\s.,+-=]+)\}", r"\\mathrm{\1}", tex)
+    tex = tex.replace(r"\degree", r"^\circ").replace("°", r"^\circ")
+    tex = tex.replace(r"\leqslant", r"\leq").replace(r"\geqslant", r"\geq")
+    return tex.strip()
+
+
 def render_latex_png(tex: str, font_pt: int = 32, color: str = "#0F172A"):
-    """Render biểu thức LaTeX sang PNG 350 DPI nền trong suốt."""
+    """Render biểu thức LaTeX sang PNG 350 DPI nền trong suốt (có tự động dự phòng nếu lỗi)."""
     dpi = 350
+    safe_tex = clean_tex_for_matplotlib(tex)
     fig = plt.figure(figsize=(0.1, 0.1), dpi=dpi)
     fig.patch.set_alpha(0.0)
-    txt = fig.text(0, 0, f"${tex}$", fontsize=font_pt, color=color, ha="left", va="baseline")
-    fig.canvas.draw()
-    bbox = txt.get_window_extent(renderer=fig.canvas.get_renderer())
-    pad = 3
-    w_px = max(int(np.ceil(bbox.width)) + 2 * pad, 4)
-    h_px = max(int(np.ceil(bbox.height)) + 2 * pad, 4)
-    fig.set_size_inches(w_px / dpi, h_px / dpi)
-    txt.set_position((pad / w_px, (-bbox.y0 + pad) / h_px))
+    try:
+        txt = fig.text(0, 0, f"${safe_tex}$", fontsize=font_pt, color=color, ha="left", va="baseline")
+        fig.canvas.draw()
+        bbox = txt.get_window_extent(renderer=fig.canvas.get_renderer())
+        pad = 3
+        w_px = max(int(np.ceil(bbox.width)) + 2 * pad, 4)
+        h_px = max(int(np.ceil(bbox.height)) + 2 * pad, 4)
+        fig.set_size_inches(w_px / dpi, h_px / dpi)
+        txt.set_position((pad / w_px, (-bbox.y0 + pad) / h_px))
 
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=dpi, transparent=True)
-    plt.close(fig)
-    buf.seek(0)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=dpi, transparent=True)
+        plt.close(fig)
+        buf.seek(0)
 
-    im = Image.open(buf).convert("RGBA")
-    alpha = np.array(im)[:, :, 3]
-    ys, xs = np.where(alpha > 5)
-    if len(xs) > 0 and len(ys) > 0:
-        im = im.crop((
-            max(0, int(xs.min()) - 2),
-            max(0, int(ys.min()) - 2),
-            min(im.width, int(xs.max()) + 3),
-            min(im.height, int(ys.max()) + 3),
-        ))
+        im = Image.open(buf).convert("RGBA")
+        alpha = np.array(im)[:, :, 3]
+        ys, xs = np.where(alpha > 5)
+        if len(xs) > 0 and len(ys) > 0:
+            im = im.crop((
+                max(0, int(xs.min()) - 2),
+                max(0, int(ys.min()) - 2),
+                min(im.width, int(xs.max()) + 3),
+                min(im.height, int(ys.max()) + 3),
+            ))
 
-    out_buf = io.BytesIO()
-    im.save(out_buf, format="PNG")
-    out_buf.seek(0)
-    return out_buf, (im.width / dpi) * 1.04, (im.height / dpi) * 1.04
+        out_buf = io.BytesIO()
+        im.save(out_buf, format="PNG")
+        out_buf.seek(0)
+        return out_buf, (im.width / dpi) * 1.04, (im.height / dpi) * 1.04
+    except Exception:
+        plt.close(fig)
+        return None, 0.0, 0.0
 
 
 def parse_rich_text(raw: str):
@@ -267,12 +283,31 @@ def draw_rich_line(
             cur_x += len(val) * char_w
         elif kind == "tex":
             buf, w_in, h_in = render_latex_png(val, font_pt=font_pt, color=color_hex)
-            if cur_x + w_in > left + max_width and cur_x > left:
-                cur_x = left
-                top += line_height
-            pic_y = top + max(0.0, (line_height - h_in) / 2.0)
-            slide.shapes.add_picture(buf, Inches(cur_x), Inches(pic_y), width=Inches(w_in), height=Inches(h_in))
-            cur_x += w_in + 0.03
+            if buf is None:
+                fallback_txt = re.sub(r"\\[a-zA-Z]+", "", val).replace("{", "").replace("}", "")
+                est_w = max(0.2, len(fallback_txt) * char_w + 0.12)
+                if cur_x + est_w > left + max_width and cur_x > left:
+                    cur_x = left
+                    top += line_height
+                tb = slide.shapes.add_textbox(Inches(cur_x), Inches(top), Inches(est_w), Inches(line_height))
+                tf = tb.text_frame
+                tf.word_wrap = False
+                tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+                tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+                r = tf.paragraphs[0].add_run()
+                r.text = fallback_txt
+                r.font.name = "Calibri"
+                r.font.size = Pt(font_pt)
+                r.font.bold = bold
+                r.font.color.rgb = color_rgb
+                cur_x += len(fallback_txt) * char_w
+            else:
+                if cur_x + w_in > left + max_width and cur_x > left:
+                    cur_x = left
+                    top += line_height
+                pic_y = top + max(0.0, (line_height - h_in) / 2.0)
+                slide.shapes.add_picture(buf, Inches(cur_x), Inches(pic_y), width=Inches(w_in), height=Inches(h_in))
+                cur_x += w_in + 0.03
     return top + line_height
 
 
