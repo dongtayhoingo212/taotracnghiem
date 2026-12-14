@@ -36,64 +36,6 @@ def get_gemini_client():
     return genai.Client(api_key=api_key)
 
 
-def extract_quiz_with_gemini(file_bytes: bytes, mime_type: str, model_name: str = "gemini-2.5-flash") -> list[dict]:
-    """Dùng Gemini API trích xuất toàn bộ câu hỏi trắc nghiệm từ ảnh hoặc PDF sang danh sách dict chuẩn."""
-    client = get_gemini_client()
-    if client is None:
-        raise RuntimeError("Chưa cấu hình GEMINI_API_KEY trong Streamlit Secrets hoặc biến môi trường.")
-
-    prompt = """
-Bạn là chuyên gia số hóa đề thi Toán THCS/THPT Việt Nam.
-Hãy trích xuất TẤT CẢ các câu hỏi trắc nghiệm có trong ảnh hoặc tài liệu PDF đính kèm thành một mảng JSON hợp lệ.
-
-Yêu cầu định dạng nghiêm ngặt:
-1. Trả về DUY NHẤT mảng JSON (không bọc trong markdown ```json hay thêm lời dẫn).
-2. Mỗi phần tử trong mảng có cấu trúc:
-   {
-     "question": "Nội dung câu hỏi...",
-     "options": ["Đáp án A", "Đáp án B", "Đáp án C", "Đáp án D"],
-     "correct_idx": 0,
-     "solution": "Lời giải chi tiết từng bước bằng tiếng Việt, mỗi bước xuống dòng bằng \\n."
-   }
-3. Toàn bộ công thức toán học, biến số ($x$, $y$, $A$, $B$, $C$), phân số ($\\frac{a}{b}$), số mũ ($x^2$), góc ($\\widehat{ABC}$), song song ($\\parallel$), vuông góc ($\\perp$), tam giác ($\\triangle ABC$) PHẢI đặt trong cặp dấu `$ ... $`.
-4. Không đặt chữ tiếng Việt có dấu bên trong cặp dấu `$ ... $`.
-5. Trong `options`, KHÔNG ghi lặp lại tiền tố "A.", "B.", "C.", "D." ở đầu chuỗi.
-6. `correct_idx` là số nguyên từ 0 đến 3 tương ứng A=0, B=1, C=2, D=3. Hãy tự giải chính xác từng câu để điền `correct_idx` và `solution`.
-"""
-
-    response = client.models.generate_content(
-        model=model_name,
-        contents=[
-            types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
-            prompt,
-        ],
-        config=types.GenerateContentConfig(
-            temperature=0.1,
-            response_mime_type="application/json",
-        ),
-    )
-
-    raw_text = (response.text or "").strip()
-    raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
-    parsed = json.loads(raw_text)
-    if not isinstance(parsed, list):
-        raise ValueError("Kết quả trả về không phải danh sách câu hỏi JSON.")
-
-    results = []
-    for item in parsed:
-        opts = item.get("options", [])
-        if len(opts) != 4:
-            continue
-        results.append({
-            "question": str(item.get("question", "")).strip(),
-            "options": [str(o).strip() for o in opts],
-            "correct_idx": max(0, min(3, int(item.get("correct_idx", 0)))),
-            "solution": str(item.get("solution", "")).strip(),
-            "figure_bytes": None,
-        })
-    return results
-
-
 def crop_and_clean_image(
     pil_img: Image.Image,
     x0_pct: float,
@@ -127,6 +69,87 @@ def crop_and_clean_image(
     out_img.save(buf, format="PNG")
     buf.seek(0)
     return buf.getvalue()
+
+
+def extract_quiz_with_gemini(file_bytes: bytes, mime_type: str, model_name: str = "gemini-2.5-flash") -> list[dict]:
+    """Dùng Gemini API trích xuất toàn bộ câu hỏi trắc nghiệm và tự động cắt vùng hình vẽ (nếu có)."""
+    client = get_gemini_client()
+    if client is None:
+        raise RuntimeError("Chưa cấu hình GEMINI_API_KEY trong Streamlit Secrets hoặc biến môi trường.")
+
+    prompt = """
+Bạn là chuyên gia số hóa đề thi Toán THCS/THPT Việt Nam.
+Hãy trích xuất TẤT CẢ các câu hỏi trắc nghiệm có trong ảnh hoặc tài liệu PDF đính kèm thành một mảng JSON hợp lệ.
+
+Yêu cầu định dạng nghiêm ngặt:
+1. Trả về DUY NHẤT mảng JSON (không bọc trong markdown ```json hay thêm lời dẫn).
+2. Mỗi phần tử trong mảng có cấu trúc:
+   {
+     "question": "Nội dung câu hỏi...",
+     "options": ["Đáp án A", "Đáp án B", "Đáp án C", "Đáp án D"],
+     "correct_idx": 0,
+     "solution": "Lời giải chi tiết từng bước bằng tiếng Việt, mỗi bước xuống dòng bằng \\n.",
+     "figure_box": [ymin, xmin, ymax, xmax]
+   }
+3. Quy tắc `figure_box`:
+   - Nếu câu hỏi có hình minh họa (hình học, biểu đồ, bảng số liệu, dãy chữ cái/hình ảnh minh họa nằm giữa câu hỏi và các đáp án A, B, C, D), hãy trả về tọa độ khung bao quanh trọn vẹn hình minh họa đó theo thang 0 đến 1000: `[ymin, xmin, ymax, xmax]` (chừa lề rộng khoảng 10–15 đơn vị để không mất nhãn a), b), c), d) hay đỉnh hình).
+   - Nếu câu hỏi không có hình minh họa, đặt `"figure_box": null`.
+4. Toàn bộ công thức toán học, biến số ($x$, $y$), tập hợp ($M = \\{x \\in \\mathbb{Z} \\mid -1 \\le x < 3\\}$, $\\{2; 3; 5\\}$), phân số ($\\frac{a}{b}$), số mũ ($x^2$), góc ($\\widehat{ABC}$), song song ($\\parallel$), vuông góc ($\\perp$), tam giác ($\\triangle ABC$) PHẢI đặt trong cặp dấu `$ ... $`.
+5. Không đặt chữ tiếng Việt có dấu bên trong cặp dấu `$ ... $`.
+6. Trong `options`, KHÔNG ghi lặp lại tiền tố "A.", "B.", "C.", "D." ở đầu chuỗi.
+7. `correct_idx` là số nguyên từ 0 đến 3 tương ứng A=0, B=1, C=2, D=3. Hãy tự giải chính xác từng câu để điền `correct_idx` và `solution`.
+"""
+
+    response = client.models.generate_content(
+        model=model_name,
+        contents=[
+            types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
+            prompt,
+        ],
+        config=types.GenerateContentConfig(
+            temperature=0.1,
+            response_mime_type="application/json",
+        ),
+    )
+
+    raw_text = (response.text or "").strip()
+    raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, list):
+        raise ValueError("Kết quả trả về không phải danh sách câu hỏi JSON.")
+
+    src_pil = None
+    if mime_type.startswith("image/"):
+        src_pil = Image.open(io.BytesIO(file_bytes))
+
+    results = []
+    for item in parsed:
+        opts = item.get("options", [])
+        if len(opts) != 4:
+            continue
+
+        fig_bytes = None
+        box = item.get("figure_box")
+        if src_pil is not None and isinstance(box, list) and len(box) == 4:
+            try:
+                ymin, xmin, ymax, xmax = [float(v) for v in box]
+                if ymax > ymin and xmax > xmin:
+                    y0_pct = max(0.0, ymin / 10.0 - 0.8)
+                    x0_pct = max(0.0, xmin / 10.0 - 0.8)
+                    y1_pct = min(100.0, ymax / 10.0 + 0.8)
+                    x1_pct = min(100.0, xmax / 10.0 + 0.8)
+                    fig_bytes = crop_and_clean_image(src_pil, x0_pct, y0_pct, x1_pct, y1_pct, upscale=3)
+            except Exception:
+                fig_bytes = None
+
+        results.append({
+            "question": str(item.get("question", "")).strip(),
+            "options": [str(o).strip() for o in opts],
+            "correct_idx": max(0, min(3, int(item.get("correct_idx", 0)))),
+            "solution": str(item.get("solution", "")).strip(),
+            "figure_bytes": fig_bytes,
+        })
+    return results
 
 
 def export_questions_json(questions: list[dict]) -> str:
@@ -172,10 +195,37 @@ def clean_tex_for_matplotlib(tex: str) -> str:
     """Chuyển các lệnh LaTeX mở rộng sang cú pháp mathtext chuẩn của matplotlib."""
     tex = re.sub(r"\\mathbb\{([A-Za-z])\}", r"\\mathbf{\1}", tex)
     tex = tex.replace(r"\dfrac", r"\frac").replace(r"\tfrac", r"\frac")
-    tex = re.sub(r"\\(?:text|mbox)\{([A-Za-z0-9\s.,+-=]+)\}", r"\\mathrm{\1}", tex)
-    tex = tex.replace(r"\degree", r"^\circ").replace("°", r"^\circ")
+    tex = tex.replace(r"\mid", "|")
+    tex = tex.replace(r"\le ", r"\leq ").replace(r"\ge ", r"\geq ")
     tex = tex.replace(r"\leqslant", r"\leq").replace(r"\geqslant", r"\geq")
+    tex = tex.replace(r"\degree", r"^\circ").replace("°", r"^\circ")
+    tex = re.sub(r"\\(?:text|mbox)\{([A-Za-z0-9\s.,+-=]+)\}", r"\\mathrm{\1}", tex)
     return tex.strip()
+
+
+def latex_to_unicode_fallback(tex: str) -> str:
+    """Chuyển biểu thức LaTeX sang Unicode dễ đọc khi matplotlib không render được."""
+    s = tex
+    replacements = [
+        (r"\mathbb{Z}", "ℤ"), (r"\mathbb{N}", "ℕ"), (r"\mathbb{R}", "ℝ"), (r"\mathbb{Q}", "ℚ"),
+        (r"\notin", " ∉ "), (r"\in", " ∈ "),
+        (r"\leqslant", " ≤ "), (r"\geqslant", " ≥ "),
+        (r"\leq", " ≤ "), (r"\le", " ≤ "),
+        (r"\geq", " ≥ "), (r"\ge", " ≥ "),
+        (r"\neq", " ≠ "), (r"\ne", " ≠ "),
+        (r"\mid", " | "), (r"\parallel", " // "), (r"\perp", " ⊥ "),
+        (r"\triangle", "△"), (r"\circ", "°"),
+        (r"\cap", " ∩ "), (r"\cup", " ∪ "), (r"\subset", " ⊂ "),
+        (r"\times", " × "), (r"\cdot", " · "), (r"\div", " : "),
+        (r"\{", "{"), (r"\}", "}"),
+    ]
+    for k, v in replacements:
+        s = s.replace(k, v)
+    s = re.sub(r"\\(?:mathrm|mathbf|text|mbox|widehat|hat|overline)\{([^{}]*)\}", r"\1", s)
+    s = re.sub(r"\\[a-zA-Z]+", "", s)
+    s = s.replace("{", "").replace("}", "")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
 
 
 def render_latex_png(tex: str, font_pt: int = 32, color: str = "#0F172A"):
@@ -284,8 +334,8 @@ def draw_rich_line(
         elif kind == "tex":
             buf, w_in, h_in = render_latex_png(val, font_pt=font_pt, color=color_hex)
             if buf is None:
-                fallback_txt = re.sub(r"\\[a-zA-Z]+", "", val).replace("{", "").replace("}", "")
-                est_w = max(0.2, len(fallback_txt) * char_w + 0.12)
+                fallback_txt = latex_to_unicode_fallback(val)
+                est_w = max(0.2, len(fallback_txt) * char_w + 0.14)
                 if cur_x + est_w > left + max_width and cur_x > left:
                     cur_x = left
                     top += line_height
@@ -296,7 +346,7 @@ def draw_rich_line(
                 tf.vertical_anchor = MSO_ANCHOR.MIDDLE
                 r = tf.paragraphs[0].add_run()
                 r.text = fallback_txt
-                r.font.name = "Calibri"
+                r.font.name = "Cambria Math"
                 r.font.size = Pt(font_pt)
                 r.font.bold = bold
                 r.font.color.rgb = color_rgb
@@ -644,12 +694,12 @@ with st.sidebar:
 
 # --- GIAO DIỆN CHÍNH ---
 st.title("Trình tạo Slide Trắc Nghiệm Toán 16:9 (.pptx)")
-st.caption("Đọc đề tự động từ Ảnh/PDF bằng Gemini • Cắt hình gốc trực tiếp • Xuất PowerPoint 350 DPI")
+st.caption("Đọc đề tự động từ Ảnh/PDF bằng Gemini • Tự động cắt hình gốc • Xuất PowerPoint 350 DPI")
 
 tab_ai, tab_manual, tab_crop = st.tabs([
     "1. Đọc đề từ Ảnh / PDF (Gemini AI)",
     "2. Nhập / Sửa thủ công",
-    "3. Gắn hình cắt gốc vào câu hỏi",
+    "3. Tinh chỉnh hình cắt gốc",
 ])
 
 with tab_ai:
@@ -664,15 +714,15 @@ with tab_ai:
     with col_m2:
         ocr_mode = st.radio("Khi bóc tách xong:", ["Thay thế danh sách hiện tại", "Nối thêm vào cuối"], horizontal=True)
 
-    if ai_file is not None and st.button("Bóc tách câu hỏi & lời giải bằng AI", type="primary"):
-        with st.spinner("Đang đọc đề, chuyển công thức LaTeX và giải chi tiết..."):
+    if ai_file is not None and st.button("Bóc tách câu hỏi & hình vẽ bằng AI", type="primary"):
+        with st.spinner("Đang đọc đề, chuyển công thức LaTeX, cắt hình gốc và giải chi tiết..."):
             try:
                 extracted = extract_quiz_with_gemini(ai_file.getvalue(), ai_file.type, model_name=model_choice)
                 if ocr_mode == "Thay thế danh sách hiện tại":
                     st.session_state.questions = extracted
                 else:
                     st.session_state.questions.extend(extracted)
-                st.success(f"Đã bóc tách thành công {len(extracted)} câu hỏi! Nếu đề có hình vẽ, chuyển sang tab 3 để cắt và gắn hình gốc.")
+                st.success(f"Đã bóc tách thành công {len(extracted)} câu hỏi!")
                 st.rerun()
             except Exception as exc:
                 st.error(f"Lỗi khi gọi Gemini API: {exc}")
@@ -704,7 +754,7 @@ with tab_crop:
         st.info("Danh sách đang trống. Hãy bóc tách hoặc thêm câu hỏi trước.")
     else:
         target_idx = st.selectbox(
-            "Chọn câu hỏi cần gắn hình gốc:",
+            "Chọn câu hỏi cần gắn hoặc cắt lại hình gốc:",
             options=list(range(len(st.session_state.questions))),
             format_func=lambda idx: f"Câu {idx + 1}: {st.session_state.questions[idx]['question'][:80]}...",
         )
@@ -712,13 +762,13 @@ with tab_crop:
         if uploaded_src is not None:
             src_img = Image.open(uploaded_src)
             col_s1, col_s2, col_s3, col_s4 = st.columns(4)
-            x0 = col_s1.slider("Trái (%)", 0.0, 95.0, 25.0, 0.5)
-            y0 = col_s2.slider("Trên (%)", 0.0, 95.0, 18.0, 0.5)
-            x1 = col_s3.slider("Phải (%)", 5.0, 100.0, 73.0, 0.5)
-            y1 = col_s4.slider("Dưới (%)", 5.0, 100.0, 36.0, 0.5)
+            x0 = col_s1.slider("Trái (%)", 0.0, 95.0, 10.0, 0.5)
+            y0 = col_s2.slider("Trên (%)", 0.0, 95.0, 30.0, 0.5)
+            x1 = col_s3.slider("Phải (%)", 5.0, 100.0, 90.0, 0.5)
+            y1 = col_s4.slider("Dưới (%)", 5.0, 100.0, 60.0, 0.5)
             if x1 > x0 and y1 > y0:
                 cropped_bytes = crop_and_clean_image(src_img, x0, y0, x1, y1, upscale=3)
-                st.image(cropped_bytes, caption="Xem trước hình gốc đã cắt & làm trong nền", width=380)
+                st.image(cropped_bytes, caption="Xem trước hình gốc đã cắt & làm trong nền", width=420)
                 if st.button("Gắn hình này vào câu đã chọn", type="primary"):
                     st.session_state.questions[target_idx]["figure_bytes"] = cropped_bytes
                     st.success(f"Đã gắn hình vào Câu {target_idx + 1}!")
@@ -730,7 +780,7 @@ st.subheader(f"Danh sách câu hỏi ({len(st.session_state.questions)} câu —
 for idx_q, item in enumerate(st.session_state.questions):
     col_info, col_del = st.columns([10, 1])
     with col_info:
-        badge_fig = " *(có hình cắt gốc)*" if item.get("figure_bytes") else ""
+        badge_fig = " *(đã có hình cắt gốc)*" if item.get("figure_bytes") else ""
         st.markdown(
             f"**Câu {idx_q + 1}:** {item['question']} — *Đáp án: {LETTERS[item['correct_idx']]}*{badge_fig}"
         )
