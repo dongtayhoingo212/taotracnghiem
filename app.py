@@ -3,6 +3,7 @@ import io
 import json
 import os
 import re
+import time
 import numpy as np
 from PIL import Image, ImageEnhance
 import matplotlib
@@ -72,7 +73,7 @@ def crop_and_clean_image(
 
 
 def extract_quiz_with_gemini(file_bytes: bytes, mime_type: str, model_name: str = "gemini-2.5-flash") -> list[dict]:
-    """Dùng Gemini API trích xuất toàn bộ câu hỏi trắc nghiệm và tự động cắt vùng hình vẽ (nếu có)."""
+    """Dùng Gemini API trích xuất toàn bộ câu hỏi trắc nghiệm và tự động cắt vùng hình vẽ (có tự thử lại khi gặp 503/429)."""
     client = get_gemini_client()
     if client is None:
         raise RuntimeError("Chưa cấu hình GEMINI_API_KEY trong Streamlit Secrets hoặc biến môi trường.")
@@ -100,17 +101,40 @@ Yêu cầu định dạng nghiêm ngặt:
 7. `correct_idx` là số nguyên từ 0 đến 3 tương ứng A=0, B=1, C=2, D=3. Hãy tự giải chính xác từng câu để điền `correct_idx` và `solution`.
 """
 
-    response = client.models.generate_content(
-        model=model_name,
-        contents=[
-            types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
-            prompt,
-        ],
-        config=types.GenerateContentConfig(
-            temperature=0.1,
-            response_mime_type="application/json",
-        ),
-    )
+    fallback_models = [model_name]
+    for m in ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"]:
+        if m not in fallback_models:
+            fallback_models.append(m)
+
+    response = None
+    last_err = None
+    for m_name in fallback_models:
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model=m_name,
+                    contents=[
+                        types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
+                        prompt,
+                    ],
+                    config=types.GenerateContentConfig(
+                        temperature=0.1,
+                        response_mime_type="application/json",
+                    ),
+                )
+                break
+            except Exception as e:
+                last_err = e
+                err_str = str(e)
+                if "503" in err_str or "429" in err_str or "UNAVAILABLE" in err_str:
+                    time.sleep(2 * (attempt + 1))
+                else:
+                    raise
+        if response is not None:
+            break
+
+    if response is None:
+        raise last_err
 
     raw_text = (response.text or "").strip()
     raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
@@ -710,7 +734,7 @@ with tab_ai:
     )
     col_m1, col_m2 = st.columns([2, 2])
     with col_m1:
-        model_choice = st.selectbox("Mô hình Gemini:", ["gemini-2.5-flash", "gemini-2.5-pro"])
+        model_choice = st.selectbox("Mô hình Gemini:", ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"])
     with col_m2:
         ocr_mode = st.radio("Khi bóc tách xong:", ["Thay thế danh sách hiện tại", "Nối thêm vào cuối"], horizontal=True)
 
