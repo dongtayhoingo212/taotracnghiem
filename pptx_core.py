@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import re
 import numpy as np
 from PIL import Image
 import matplotlib
@@ -17,60 +18,117 @@ plt.rcParams["mathtext.fontset"] = "cm"
 plt.rcParams["font.family"] = "serif"
 
 LETTERS = ["A", "B", "C", "D"]
+SUB_LETTERS = ["a)", "b)", "c)", "d)", "e)", "f)"]
+TYPE_LABELS = {
+    "mcq": "Trắc nghiệm (A/B/C/D)",
+    "true_false": "Đúng / Sai",
+    "fill_blank": "Điền vào chỗ trống (...)",
+    "essay": "Tự luận",
+}
 
 
 def import_questions_json(raw_json: str) -> list[dict]:
+    """Đọc chuỗi JSON (tương thích cả định dạng cũ và 4 dạng bài mới) thành danh sách câu hỏi."""
     data = json.loads(raw_json)
     if not isinstance(data, list):
         raise ValueError("File JSON phải chứa danh sách (mảng) các câu hỏi.")
     loaded = []
-    for idx, item in enumerate(data, start=1):
-        if "question" not in item or "options" not in item or len(item["options"]) != 4:
-            raise ValueError(f"Câu hỏi số {idx} thiếu trường 'question' hoặc chưa đủ 4 đáp án.")
+    for item in data:
+        q_type = str(item.get("type", "mcq")).strip().lower()
+        if q_type not in TYPE_LABELS:
+            q_type = "mcq"
         fig_bytes = base64.b64decode(item["figure_base64"]) if item.get("figure_base64") else None
+        opts = [str(x) for x in (item.get("options") or ["", "", "", ""])]
+        if len(opts) < 4:
+            opts += [""] * (4 - len(opts))
         loaded.append({
-            "question": str(item["question"]),
-            "options": [str(x) for x in item["options"]],
-            "correct_idx": int(item.get("correct_idx", 0)),
-            "solution": str(item.get("solution", "")),
+            "type": q_type,
+            "question": str(item.get("question", "")),
+            "options": opts[:4],
+            "correct_idx": max(0, min(3, int(item.get("correct_idx", 0) or 0))),
+            "statements": item.get("statements") or [],
+            "answer": str(item.get("answer", "") or ""),
+            "solution": str(item.get("solution", "") or ""),
             "figure_bytes": fig_bytes,
         })
     return loaded
 
 
+def clean_tex_for_matplotlib(tex: str) -> str:
+    """Chuyển các lệnh LaTeX mở rộng sang cú pháp mathtext chuẩn của matplotlib."""
+    tex = re.sub(r"\\mathbb\{([A-Za-z])\}", r"\\mathbf{\1}", tex)
+    tex = tex.replace(r"\dfrac", r"\frac").replace(r"\tfrac", r"\frac")
+    tex = tex.replace(r"\mid", "|")
+    tex = tex.replace(r"\le ", r"\leq ").replace(r"\ge ", r"\geq ")
+    tex = tex.replace(r"\leqslant", r"\leq").replace(r"\geqslant", r"\geq")
+    tex = tex.replace(r"\degree", r"^\circ").replace("°", r"^\circ")
+    tex = re.sub(r"\\(?:text|mbox)\{([A-Za-z0-9\s.,+-=]+)\}", r"\\mathrm{\1}", tex)
+    return tex.strip()
+
+
+def latex_to_unicode_fallback(tex: str) -> str:
+    """Chuyển biểu thức LaTeX sang Unicode dễ đọc khi matplotlib không render được."""
+    s = tex
+    replacements = [
+        (r"\mathbb{Z}", "ℤ"), (r"\mathbb{N}", "ℕ"), (r"\mathbb{R}", "ℝ"), (r"\mathbb{Q}", "ℚ"),
+        (r"\notin", " ∉ "), (r"\in", " ∈ "),
+        (r"\leqslant", " ≤ "), (r"\geqslant", " ≥ "),
+        (r"\leq", " ≤ "), (r"\le", " ≤ "),
+        (r"\geq", " ≥ "), (r"\ge", " ≥ "),
+        (r"\neq", " ≠ "), (r"\ne", " ≠ "),
+        (r"\mid", " | "), (r"\parallel", " // "), (r"\perp", " ⊥ "),
+        (r"\triangle", "△"), (r"\circ", "°"),
+        (r"\cap", " ∩ "), (r"\cup", " ∪ "), (r"\subset", " ⊂ "),
+        (r"\times", " × "), (r"\cdot", " · "), (r"\div", " : "),
+        (r"\{", "{"), (r"\}", "}"),
+    ]
+    for k, v in replacements:
+        s = s.replace(k, v)
+    s = re.sub(r"\\(?:mathrm|mathbf|text|mbox|widehat|hat|overline)\{([^{}]*)\}", r"\1", s)
+    s = re.sub(r"\\[a-zA-Z]+", "", s)
+    s = s.replace("{", "").replace("}", "")
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def render_latex_png(tex: str, font_pt: int = 32, color: str = "#0F172A"):
+    """Render biểu thức LaTeX sang PNG 350 DPI nền trong suốt (có tự động dự phòng nếu lỗi)."""
     dpi = 350
+    safe_tex = clean_tex_for_matplotlib(tex)
     fig = plt.figure(figsize=(0.1, 0.1), dpi=dpi)
     fig.patch.set_alpha(0.0)
-    txt = fig.text(0, 0, f"${tex}$", fontsize=font_pt, color=color, ha="left", va="baseline")
-    fig.canvas.draw()
-    bbox = txt.get_window_extent(renderer=fig.canvas.get_renderer())
-    pad = 3
-    w_px = max(int(np.ceil(bbox.width)) + 2 * pad, 4)
-    h_px = max(int(np.ceil(bbox.height)) + 2 * pad, 4)
-    fig.set_size_inches(w_px / dpi, h_px / dpi)
-    txt.set_position((pad / w_px, (-bbox.y0 + pad) / h_px))
+    try:
+        txt = fig.text(0, 0, f"${safe_tex}$", fontsize=font_pt, color=color, ha="left", va="baseline")
+        fig.canvas.draw()
+        bbox = txt.get_window_extent(renderer=fig.canvas.get_renderer())
+        pad = 3
+        w_px = max(int(np.ceil(bbox.width)) + 2 * pad, 4)
+        h_px = max(int(np.ceil(bbox.height)) + 2 * pad, 4)
+        fig.set_size_inches(w_px / dpi, h_px / dpi)
+        txt.set_position((pad / w_px, (-bbox.y0 + pad) / h_px))
 
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=dpi, transparent=True)
-    plt.close(fig)
-    buf.seek(0)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=dpi, transparent=True)
+        plt.close(fig)
+        buf.seek(0)
 
-    im = Image.open(buf).convert("RGBA")
-    alpha = np.array(im)[:, :, 3]
-    ys, xs = np.where(alpha > 5)
-    if len(xs) > 0 and len(ys) > 0:
-        im = im.crop((
-            max(0, int(xs.min()) - 2),
-            max(0, int(ys.min()) - 2),
-            min(im.width, int(xs.max()) + 3),
-            min(im.height, int(ys.max()) + 3),
-        ))
+        im = Image.open(buf).convert("RGBA")
+        alpha = np.array(im)[:, :, 3]
+        ys, xs = np.where(alpha > 5)
+        if len(xs) > 0 and len(ys) > 0:
+            im = im.crop((
+                max(0, int(xs.min()) - 2),
+                max(0, int(ys.min()) - 2),
+                min(im.width, int(xs.max()) + 3),
+                min(im.height, int(ys.max()) + 3),
+            ))
 
-    out_buf = io.BytesIO()
-    im.save(out_buf, format="PNG")
-    out_buf.seek(0)
-    return out_buf, (im.width / dpi) * 1.04, (im.height / dpi) * 1.04
+        out_buf = io.BytesIO()
+        im.save(out_buf, format="PNG")
+        out_buf.seek(0)
+        return out_buf, (im.width / dpi) * 1.04, (im.height / dpi) * 1.04
+    except Exception:
+        plt.close(fig)
+        return None, 0.0, 0.0
 
 
 def parse_rich_text(raw: str):
@@ -122,13 +180,44 @@ def draw_rich_line(slide, raw_text, left, top, max_width, line_height, font_pt, 
             cur_x += len(val) * char_w
         elif kind == "tex":
             buf, w_in, h_in = render_latex_png(val, font_pt=font_pt, color=color_hex)
-            if cur_x + w_in > left + max_width and cur_x > left:
-                cur_x = left
-                top += line_height
-            pic_y = top + max(0.0, (line_height - h_in) / 2.0)
-            slide.shapes.add_picture(buf, Inches(cur_x), Inches(pic_y), width=Inches(w_in), height=Inches(h_in))
-            cur_x += w_in + 0.03
+            if buf is None:
+                fallback_txt = latex_to_unicode_fallback(val)
+                est_w = max(0.2, len(fallback_txt) * char_w + 0.14)
+                if cur_x + est_w > left + max_width and cur_x > left:
+                    cur_x = left
+                    top += line_height
+                tb = slide.shapes.add_textbox(Inches(cur_x), Inches(top), Inches(est_w), Inches(line_height))
+                tf = tb.text_frame
+                tf.word_wrap = False
+                tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+                tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+                r = tf.paragraphs[0].add_run()
+                r.text = fallback_txt
+                r.font.name = "Cambria Math"
+                r.font.size = Pt(font_pt)
+                r.font.bold = bold
+                r.font.color.rgb = color_rgb
+                cur_x += len(fallback_txt) * char_w
+            else:
+                if cur_x + w_in > left + max_width and cur_x > left:
+                    cur_x = left
+                    top += line_height
+                pic_y = top + max(0.0, (line_height - h_in) / 2.0)
+                slide.shapes.add_picture(buf, Inches(cur_x), Inches(pic_y), width=Inches(w_in), height=Inches(h_in))
+                cur_x += w_in + 0.03
     return top + line_height
+
+
+def draw_multiline_rich(slide, text, left, top, max_width, line_height, font_pt, color_rgb, color_hex, bold=False, max_y=7.0):
+    cur_y = top
+    for line in text.splitlines():
+        if line.strip():
+            if cur_y + line_height > max_y:
+                break
+            cur_y = draw_rich_line(
+                slide, line.strip(), left, cur_y, max_width, line_height, font_pt, color_rgb, color_hex, bold=bold
+            )
+    return cur_y
 
 
 def add_card(slide, left, top, width, height, fill_rgb, border_rgb, border_pt=1.5):
@@ -143,7 +232,23 @@ def add_card(slide, left, top, width, height, fill_rgb, border_rgb, border_pt=1.
     return shp
 
 
+def place_figure_in_box(slide, fig_bytes, left, top, width, height, c_white, c_bdr):
+    add_card(slide, left, top, width, height, c_white, c_bdr, 1.5)
+    im_f = Image.open(io.BytesIO(fig_bytes))
+    aspect = im_f.width / im_f.height
+    aw, ah = width * 0.88, height * 0.88
+    dh, dw = (ah, ah * aspect) if (aw / ah > aspect) else (aw / aspect, aw)
+    slide.shapes.add_picture(
+        io.BytesIO(fig_bytes),
+        Inches(left + (width - dw) / 2.0),
+        Inches(top + (height - dh) / 2.0),
+        width=Inches(dw),
+        height=Inches(dh),
+    )
+
+
 def build_pptx(questions: list[dict]) -> bytes:
+    """Dựng file PowerPoint 16:9 (2 slide/câu) cho cả 4 dạng bài tập Toán."""
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
@@ -161,14 +266,22 @@ def build_pptx(questions: list[dict]) -> bytes:
     c_green_bg = RGBColor(220, 252, 231)
     c_green_bdr = RGBColor(22, 163, 74)
     c_green_txt = RGBColor(20, 83, 45)
+    c_red_bg = RGBColor(254, 226, 226)
+    c_red_bdr = RGBColor(220, 38, 38)
+    c_amber_bg = RGBColor(254, 243, 199)
+    c_amber_bdr = RGBColor(217, 119, 6)
     c_dim_bg = RGBColor(241, 245, 249)
     c_dim_txt = RGBColor(148, 163, 184)
 
     for i, q in enumerate(questions, start=1):
+        q_type = q.get("type", "mcq")
         fig_bytes = q.get("figure_bytes")
         has_fig = fig_bytes is not None
+        type_title = TYPE_LABELS.get(q_type, "Trắc nghiệm").upper()
 
-        # Slide 1: Câu hỏi
+        # =====================================================================
+        # SLIDE 1: ĐỀ BÀI
+        # =====================================================================
         s1 = prs.slides.add_slide(blank)
         s1.background.fill.solid()
         s1.background.fill.fore_color.rgb = c_bg
@@ -179,198 +292,253 @@ def build_pptx(questions: list[dict]) -> bytes:
         htf.margin_left = Inches(0.25)
         htf.vertical_anchor = MSO_ANCHOR.MIDDLE
         hr = htf.paragraphs[0].add_run()
-        hr.text = f"CÂU {i} / {len(questions)}"
+        hr.text = f"CÂU {i} / {len(questions)}   •   {type_title}"
         hr.font.name = "Calibri"
         hr.font.size = Pt(18)
         hr.font.bold = True
         hr.font.color.rgb = c_white
 
-        q_end_y = draw_rich_line(
-            s1, q["question"], left=0.55, top=0.84, max_width=12.23,
-            line_height=0.56, font_pt=32, color_rgb=c_dark, color_hex="#0F172A", bold=True
-        )
-        content_top = max(1.95, q_end_y + 0.18)
-        avail_h = 7.22 - content_top
-
-        if has_fig:
-            fig_box_l, fig_box_w = 6.95, 5.88
-            add_card(s1, fig_box_l, content_top, fig_box_w, avail_h, c_white, c_bdr, 1.5)
-            im_f = Image.open(io.BytesIO(fig_bytes))
-            aspect = im_f.width / im_f.height
-            aw, ah = fig_box_w * 0.88, avail_h * 0.88
-            dh, dw = (ah, ah * aspect) if (aw / ah > aspect) else (aw / aspect, aw)
-            s1.shapes.add_picture(
-                io.BytesIO(fig_bytes),
-                Inches(fig_box_l + (fig_box_w - dw) / 2.0),
-                Inches(content_top + (avail_h - dh) / 2.0),
-                width=Inches(dw), height=Inches(dh),
+        if q_type == "mcq":
+            q_end_y = draw_multiline_rich(
+                s1, q["question"], 0.55, 0.84, 12.23, 0.54, 30, c_dark, "#0F172A", bold=True, max_y=3.2
             )
-            opt_w, gap_y = 6.15, 0.16
-            card_h = (avail_h - 3 * gap_y) / 4.0
-            for idx in range(4):
-                cy = content_top + idx * (card_h + gap_y)
-                add_card(s1, 0.55, cy, opt_w, card_h, c_white, c_blue_bdr, 1.75)
-                b_sz = min(0.66, card_h * 0.72)
-                bdg = add_card(s1, 0.72, cy + (card_h - b_sz) / 2.0, b_sz, b_sz, c_navy, c_navy, 0)
-                bdg.adjustments[0] = 0.25
-                btf = bdg.text_frame
-                btf.margin_left = btf.margin_right = btf.margin_top = btf.margin_bottom = 0
-                btf.vertical_anchor = MSO_ANCHOR.MIDDLE
-                btf.paragraphs[0].alignment = PP_ALIGN.CENTER
-                br = btf.paragraphs[0].add_run()
-                br.text = LETTERS[idx]
-                br.font.name = "Calibri"
-                br.font.size = Pt(26)
-                br.font.bold = True
-                br.font.color.rgb = c_white
-                draw_rich_line(
-                    s1, q["options"][idx], left=0.72 + b_sz + 0.22, top=cy + (card_h - 0.55) / 2.0,
-                    max_width=opt_w - b_sz - 0.45, line_height=0.55, font_pt=28,
-                    color_rgb=c_dark, color_hex="#0F172A", bold=True,
-                )
-        else:
-            gap_x, gap_y = 0.35, 0.26
-            card_w = (12.23 - gap_x) / 2.0
-            card_h = (avail_h - gap_y) / 2.0
-            for idx in range(4):
-                r_i, c_i = divmod(idx, 2)
-                cx = 0.55 + c_i * (card_w + gap_x)
-                cy = content_top + r_i * (card_h + gap_y)
-                add_card(s1, cx, cy, card_w, card_h, c_white, c_blue_bdr, 1.75)
-                b_sz = min(0.74, card_h * 0.62)
-                bdg = add_card(s1, cx + 0.22, cy + (card_h - b_sz) / 2.0, b_sz, b_sz, c_navy, c_navy, 0)
-                bdg.adjustments[0] = 0.25
-                btf = bdg.text_frame
-                btf.margin_left = btf.margin_right = btf.margin_top = btf.margin_bottom = 0
-                btf.vertical_anchor = MSO_ANCHOR.MIDDLE
-                btf.paragraphs[0].alignment = PP_ALIGN.CENTER
-                br = btf.paragraphs[0].add_run()
-                br.text = LETTERS[idx]
-                br.font.name = "Calibri"
-                br.font.size = Pt(28)
-                br.font.bold = True
-                br.font.color.rgb = c_white
-                draw_rich_line(
-                    s1, q["options"][idx], left=cx + 0.22 + b_sz + 0.25, top=cy + (card_h - 0.62) / 2.0,
-                    max_width=card_w - b_sz - 0.60, line_height=0.62, font_pt=32,
-                    color_rgb=c_dark, color_hex="#0F172A", bold=True,
-                )
+            content_top = max(1.95, q_end_y + 0.18)
+            avail_h = 7.22 - content_top
 
-        # Slide 2: Đáp án & Lời giải
+            if has_fig:
+                place_figure_in_box(s1, fig_bytes, 6.95, content_top, 5.88, avail_h, c_white, c_bdr)
+                opt_w, gap_y = 6.15, 0.16
+                card_h = (avail_h - 3 * gap_y) / 4.0
+                for idx in range(4):
+                    cy = content_top + idx * (card_h + gap_y)
+                    add_card(s1, 0.55, cy, opt_w, card_h, c_white, c_blue_bdr, 1.75)
+                    b_sz = min(0.66, card_h * 0.72)
+                    bdg = add_card(s1, 0.72, cy + (card_h - b_sz) / 2.0, b_sz, b_sz, c_navy, c_navy, 0)
+                    bdg.adjustments[0] = 0.25
+                    btf = bdg.text_frame
+                    btf.margin_left = btf.margin_right = btf.margin_top = btf.margin_bottom = 0
+                    btf.vertical_anchor = MSO_ANCHOR.MIDDLE
+                    btf.paragraphs[0].alignment = PP_ALIGN.CENTER
+                    br = btf.paragraphs[0].add_run()
+                    br.text = LETTERS[idx]
+                    br.font.name = "Calibri"
+                    br.font.size = Pt(26)
+                    br.font.bold = True
+                    br.font.color.rgb = c_white
+                    draw_rich_line(
+                        s1, q["options"][idx], 0.72 + b_sz + 0.22, cy + (card_h - 0.55) / 2.0,
+                        opt_w - b_sz - 0.45, 0.55, 28, c_dark, "#0F172A", bold=True
+                    )
+            else:
+                gap_x, gap_y = 0.35, 0.26
+                card_w = (12.23 - gap_x) / 2.0
+                card_h = (avail_h - gap_y) / 2.0
+                for idx in range(4):
+                    r_i, c_i = divmod(idx, 2)
+                    cx = 0.55 + c_i * (card_w + gap_x)
+                    cy = content_top + r_i * (card_h + gap_y)
+                    add_card(s1, cx, cy, card_w, card_h, c_white, c_blue_bdr, 1.75)
+                    b_sz = min(0.74, card_h * 0.62)
+                    bdg = add_card(s1, cx + 0.22, cy + (card_h - b_sz) / 2.0, b_sz, b_sz, c_navy, c_navy, 0)
+                    bdg.adjustments[0] = 0.25
+                    btf = bdg.text_frame
+                    btf.margin_left = btf.margin_right = btf.margin_top = btf.margin_bottom = 0
+                    btf.vertical_anchor = MSO_ANCHOR.MIDDLE
+                    btf.paragraphs[0].alignment = PP_ALIGN.CENTER
+                    br = btf.paragraphs[0].add_run()
+                    br.text = LETTERS[idx]
+                    br.font.name = "Calibri"
+                    br.font.size = Pt(28)
+                    br.font.bold = True
+                    br.font.color.rgb = c_white
+                    draw_rich_line(
+                        s1, q["options"][idx], cx + 0.22 + b_sz + 0.25, cy + (card_h - 0.62) / 2.0,
+                        card_w - b_sz - 0.60, 0.62, 32, c_dark, "#0F172A", bold=True
+                    )
+
+        elif q_type == "true_false":
+            q_end_y = draw_multiline_rich(
+                s1, q["question"], 0.55, 0.84, 12.23, 0.50, 28, c_dark, "#0F172A", bold=True, max_y=2.6
+            )
+            content_top = max(1.85, q_end_y + 0.16)
+            avail_h = 7.22 - content_top
+            stmts = q.get("statements") or []
+            row_w = 7.65 if has_fig else 12.23
+            if has_fig:
+                place_figure_in_box(s1, fig_bytes, 0.55 + row_w + 0.22, content_top, 12.23 - row_w - 0.22, avail_h, c_white, c_bdr)
+
+            n_st = max(1, len(stmts))
+            gap_y = 0.16
+            row_h = min(1.25, (avail_h - (n_st - 1) * gap_y) / n_st)
+            for idx, st_item in enumerate(stmts):
+                ry = content_top + idx * (row_h + gap_y)
+                add_card(s1, 0.55, ry, row_w, row_h, c_white, c_blue_bdr, 1.5)
+                prefix = SUB_LETTERS[idx] if idx < len(SUB_LETTERS) else f"{idx+1})"
+                draw_rich_line(
+                    s1, f"{prefix} {st_item['text']}", 0.78, ry + (row_h - 0.50) / 2.0,
+                    row_w - 2.15, 0.50, 24, c_dark, "#0F172A", bold=False
+                )
+                box_tf = add_card(s1, 0.55 + row_w - 1.70, ry + (row_h - 0.54) / 2.0, 1.50, 0.54, c_dim_bg, c_bdr, 1.2)
+                btf = box_tf.text_frame
+                btf.vertical_anchor = MSO_ANCHOR.MIDDLE
+                btf.paragraphs[0].alignment = PP_ALIGN.CENTER
+                br = btf.paragraphs[0].add_run()
+                br.text = "Đ / S ?"
+                br.font.name = "Calibri"
+                br.font.size = Pt(20)
+                br.font.bold = True
+                br.font.color.rgb = c_mid
+
+        elif q_type == "fill_blank":
+            text_w = 7.4 if has_fig else 12.23
+            q_end_y = draw_multiline_rich(
+                s1, q["question"], 0.55, 0.95, text_w, 0.62, 32, c_dark, "#0F172A", bold=True, max_y=5.2
+            )
+            if has_fig:
+                place_figure_in_box(s1, fig_bytes, 0.55 + text_w + 0.25, 0.95, 12.23 - text_w - 0.25, 6.20, c_white, c_bdr)
+            ans_top = max(4.6, q_end_y + 0.45)
+            ans_card = add_card(s1, 0.55, ans_top, text_w, 1.55, c_amber_bg, c_amber_bdr, 2.0)
+            atf = ans_card.text_frame
+            atf.margin_left = Inches(0.35)
+            atf.vertical_anchor = MSO_ANCHOR.MIDDLE
+            ar = atf.paragraphs[0].add_run()
+            ar.text = "Đáp án cần điền:  ................................................"
+            ar.font.name = "Calibri"
+            ar.font.size = Pt(28)
+            ar.font.bold = True
+            ar.font.color.rgb = c_dark
+
+        else:
+            text_w = 7.55 if has_fig else 12.23
+            add_card(s1, 0.55, 0.88, text_w, 6.32, c_white, c_blue_bdr, 1.75)
+            draw_multiline_rich(
+                s1, q["question"], 0.85, 1.15, text_w - 0.60, 0.58, 28, c_dark, "#0F172A", bold=True, max_y=6.95
+            )
+            if has_fig:
+                place_figure_in_box(s1, fig_bytes, 0.55 + text_w + 0.22, 0.88, 12.23 - text_w - 0.22, 6.32, c_white, c_bdr)
+
+        # =====================================================================
+        # SLIDE 2: ĐÁP ÁN & LỜI GIẢI CHI TIẾT
+        # =====================================================================
         s2 = prs.slides.add_slide(blank)
         s2.background.fill.solid()
         s2.background.fill.fore_color.rgb = c_bg
 
-        ans_letter = LETTERS[q["correct_idx"]]
+        if q_type == "mcq":
+            hdr2_text = f"ĐÁP ÁN & LỜI GIẢI — CÂU {i}   |   ĐÁP ÁN ĐÚNG: {LETTERS[q['correct_idx']]}"
+        elif q_type == "true_false":
+            hdr2_text = f"ĐÁP ÁN ĐÚNG / SAI — CÂU {i}"
+        elif q_type == "fill_blank":
+            hdr2_text = f"ĐÁP ÁN ĐIỀN KHUYẾT & LỜI GIẢI — CÂU {i}"
+        else:
+            hdr2_text = f"HƯỚNG DẪN GIẢI TỰ LUẬN — CÂU {i}"
+
         hdr2 = add_card(s2, 0.5, 0.2, 12.333, 0.52, c_green_hdr, c_green_hdr, 0)
         hdr2.adjustments[0] = 0.2
         htf2 = hdr2.text_frame
         htf2.margin_left = Inches(0.25)
         htf2.vertical_anchor = MSO_ANCHOR.MIDDLE
         hr2 = htf2.paragraphs[0].add_run()
-        hr2.text = f"ĐÁP ÁN & LỜI GIẢI — CÂU {i}   |   ĐÁP ÁN ĐÚNG: {ans_letter}"
+        hr2.text = hdr2_text
         hr2.font.name = "Calibri"
         hr2.font.size = Pt(18)
         hr2.font.bold = True
         hr2.font.color.rgb = c_white
 
-        recap_end = draw_rich_line(
-            s2, q["question"], left=0.55, top=0.82, max_width=12.23,
-            line_height=0.40, font_pt=20, color_rgb=c_mid, color_hex="#475569", bold=False
-        )
-        row_top, row_h, opt_gap = recap_end + 0.12, 0.92, 0.18
-        opt_w = (12.23 - 3 * opt_gap) / 4.0
+        recap_txt = q["question"].splitlines()[0] if q["question"] else ""
+        recap_end = draw_rich_line(s2, recap_txt, 0.55, 0.82, 12.23, 0.40, 20, c_mid, "#475569", bold=False)
 
-        for idx in range(4):
-            is_ok = idx == q["correct_idx"]
-            ox = 0.55 + idx * (opt_w + opt_gap)
-            add_card(
-                s2, ox, row_top, opt_w, row_h,
-                c_green_bg if is_ok else c_dim_bg,
-                c_green_bdr if is_ok else c_bdr,
-                2.5 if is_ok else 1.0,
-            )
-            b_sz = 0.48
-            bdg = add_card(
-                s2, ox + 0.14, row_top + (row_h - b_sz) / 2.0, b_sz, b_sz,
-                c_green_bdr if is_ok else c_dim_txt,
-                c_green_bdr if is_ok else c_dim_txt,
-                0,
-            )
-            bdg.adjustments[0] = 0.25
-            btf = bdg.text_frame
-            btf.margin_left = btf.margin_right = btf.margin_top = btf.margin_bottom = 0
-            btf.vertical_anchor = MSO_ANCHOR.MIDDLE
-            btf.paragraphs[0].alignment = PP_ALIGN.CENTER
-            br = btf.paragraphs[0].add_run()
-            br.text = LETTERS[idx]
-            br.font.name = "Calibri"
-            br.font.size = Pt(21)
-            br.font.bold = True
-            br.font.color.rgb = c_white
+        if q_type == "mcq":
+            row_top, row_h, opt_gap = recap_end + 0.12, 0.92, 0.18
+            opt_w = (12.23 - 3 * opt_gap) / 4.0
+            for idx in range(4):
+                is_ok = idx == q["correct_idx"]
+                ox = 0.55 + idx * (opt_w + opt_gap)
+                add_card(s2, ox, row_top, opt_w, row_h, c_green_bg if is_ok else c_dim_bg, c_green_bdr if is_ok else c_bdr, 2.5 if is_ok else 1.0)
+                b_sz = 0.48
+                bdg = add_card(s2, ox + 0.14, row_top + (row_h - b_sz) / 2.0, b_sz, b_sz, c_green_bdr if is_ok else c_dim_txt, c_green_bdr if is_ok else c_dim_txt, 0)
+                bdg.adjustments[0] = 0.25
+                btf = bdg.text_frame
+                btf.margin_left = btf.margin_right = btf.margin_top = btf.margin_bottom = 0
+                btf.vertical_anchor = MSO_ANCHOR.MIDDLE
+                btf.paragraphs[0].alignment = PP_ALIGN.CENTER
+                br = btf.paragraphs[0].add_run()
+                br.text = LETTERS[idx]
+                br.font.name = "Calibri"
+                br.font.size = Pt(21)
+                br.font.bold = True
+                br.font.color.rgb = c_white
+                draw_rich_line(
+                    s2, q["options"][idx], ox + 0.14 + b_sz + 0.14, row_top + (row_h - 0.46) / 2.0,
+                    opt_w - b_sz - 0.32, 0.46, 22, c_green_txt if is_ok else c_dim_txt,
+                    "#14532D" if is_ok else "#94A3B8", bold=is_ok
+                )
+            sol_top = row_top + row_h + 0.18
 
+        elif q_type == "true_false":
+            stmts = q.get("statements") or []
+            cur_y = recap_end + 0.12
+            for idx, st_item in enumerate(stmts):
+                is_t = bool(st_item.get("is_true", True))
+                rh = 0.68
+                add_card(s2, 0.55, cur_y, 12.23, rh, c_green_bg if is_t else c_red_bg, c_green_bdr if is_t else c_red_bdr, 1.5)
+                prefix = SUB_LETTERS[idx] if idx < len(SUB_LETTERS) else f"{idx+1})"
+                draw_rich_line(
+                    s2, f"{prefix} {st_item['text']}", 0.78, cur_y + (rh - 0.42) / 2.0,
+                    10.2, 0.42, 21, c_dark, "#0F172A", bold=False
+                )
+                bdg = add_card(s2, 11.20, cur_y + (rh - 0.46) / 2.0, 1.38, 0.46, c_green_bdr if is_t else c_red_bdr, c_green_bdr if is_t else c_red_bdr, 0)
+                btf = bdg.text_frame
+                btf.vertical_anchor = MSO_ANCHOR.MIDDLE
+                btf.paragraphs[0].alignment = PP_ALIGN.CENTER
+                br = btf.paragraphs[0].add_run()
+                br.text = "ĐÚNG" if is_t else "SAI"
+                br.font.name = "Calibri"
+                br.font.size = Pt(19)
+                br.font.bold = True
+                br.font.color.rgb = c_white
+                cur_y += rh + 0.10
+            sol_top = cur_y + 0.10
+
+        elif q_type == "fill_blank":
+            ans_top = recap_end + 0.14
+            add_card(s2, 0.55, ans_top, 12.23, 0.96, c_green_bg, c_green_bdr, 2.5)
             draw_rich_line(
-                s2, q["options"][idx], left=ox + 0.14 + b_sz + 0.14, top=row_top + (row_h - 0.46) / 2.0,
-                max_width=opt_w - b_sz - 0.32, line_height=0.46, font_pt=22,
-                color_rgb=c_green_txt if is_ok else c_dim_txt,
-                color_hex="#14532D" if is_ok else "#94A3B8",
-                bold=is_ok,
+                s2, f"Đáp án đúng:  {q.get('answer', '')}", 0.85, ans_top + 0.22,
+                11.6, 0.52, 28, c_green_txt, "#14532D", bold=True
             )
+            sol_top = ans_top + 1.12
 
-        sol_top = row_top + row_h + 0.18
-        sol_h = 7.22 - sol_top
+        else:
+            sol_top = recap_end + 0.16
 
+        sol_h = max(1.6, 7.22 - sol_top)
         if has_fig:
             sol_w = 7.75
             add_card(s2, 0.55, sol_top, sol_w, sol_h, c_blue_bg, c_blue_bdr, 1.75)
-            lbl = s2.shapes.add_textbox(Inches(0.8), Inches(sol_top + 0.14), Inches(4.0), Inches(0.4))
+            lbl = s2.shapes.add_textbox(Inches(0.8), Inches(sol_top + 0.12), Inches(4.5), Inches(0.38))
+            lr = lbl.text_frame.paragraphs[0].add_run()
+            lr.text = "HƯỚNG DẪN GIẢI:"
+            lr.font.name = "Calibri"
+            lr.font.size = Pt(20)
+            lr.font.bold = True
+            lr.font.color.rgb = c_navy
+            draw_multiline_rich(
+                s2, q.get("solution", ""), 0.80, sol_top + 0.54, sol_w - 0.50, 0.46, 23, c_dark, "#0F172A", bold=False, max_y=7.10
+            )
+            place_figure_in_box(s2, fig_bytes, 0.55 + sol_w + 0.22, sol_top, 12.23 - sol_w - 0.22, sol_h, c_white, c_bdr)
+        else:
+            add_card(s2, 0.55, sol_top, 12.23, sol_h, c_blue_bg, c_blue_bdr, 1.75)
+            lbl = s2.shapes.add_textbox(Inches(0.82), Inches(sol_top + 0.14), Inches(4.5), Inches(0.40))
             lr = lbl.text_frame.paragraphs[0].add_run()
             lr.text = "HƯỚNG DẪN GIẢI:"
             lr.font.name = "Calibri"
             lr.font.size = Pt(21)
             lr.font.bold = True
             lr.font.color.rgb = c_navy
-
-            cur_sol_y = sol_top + 0.58
-            for line in q["solution"].splitlines():
-                if line.strip():
-                    cur_sol_y = draw_rich_line(
-                        s2, line.strip(), left=0.80, top=cur_sol_y,
-                        max_width=sol_w - 0.50, line_height=0.48,
-                        font_pt=24, color_rgb=c_dark, color_hex="#0F172A", bold=False
-                    )
-
-            fig_l = 0.55 + sol_w + 0.22
-            fig_w = 12.23 - sol_w - 0.22
-            add_card(s2, fig_l, sol_top, fig_w, sol_h, c_white, c_bdr, 1.5)
-            im_f = Image.open(io.BytesIO(fig_bytes))
-            aspect = im_f.width / im_f.height
-            aw, ah = fig_w * 0.88, sol_h * 0.88
-            dh, dw = (ah, ah * aspect) if (aw / ah > aspect) else (aw / aspect, aw)
-            s2.shapes.add_picture(
-                io.BytesIO(fig_bytes),
-                Inches(fig_l + (fig_w - dw) / 2.0),
-                Inches(sol_top + (sol_h - dh) / 2.0),
-                width=Inches(dw), height=Inches(dh),
+            draw_multiline_rich(
+                s2, q.get("solution", ""), 0.82, sol_top + 0.58, 11.70, 0.50, 25, c_dark, "#0F172A", bold=False, max_y=7.10
             )
-        else:
-            add_card(s2, 0.55, sol_top, 12.23, sol_h, c_blue_bg, c_blue_bdr, 1.75)
-            lbl = s2.shapes.add_textbox(Inches(0.82), Inches(sol_top + 0.16), Inches(4.5), Inches(0.42))
-            lr = lbl.text_frame.paragraphs[0].add_run()
-            lr.text = "HƯỚNG DẪN GIẢI:"
-            lr.font.name = "Calibri"
-            lr.font.size = Pt(22)
-            lr.font.bold = True
-            lr.font.color.rgb = c_navy
-
-            cur_sol_y = sol_top + 0.64
-            for line in q["solution"].splitlines():
-                if line.strip():
-                    cur_sol_y = draw_rich_line(
-                        s2, line.strip(), left=0.82, top=cur_sol_y,
-                        max_width=11.70, line_height=0.52,
-                        font_pt=26, color_rgb=c_dark, color_hex="#0F172A", bold=False
-                    )
 
     out = io.BytesIO()
     prs.save(out)
