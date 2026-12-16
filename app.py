@@ -85,7 +85,7 @@ def crop_and_clean_image(
     return buf.getvalue()
 
 
-def extract_quiz_with_gemini(file_bytes: bytes, mime_type: str, model_name: str = "gemini-2.5-flash") -> list[dict]:
+def extract_quiz_with_gemini(file_bytes: bytes, mime_type: str, model_name: str = "gemini-3.8-flash") -> list[dict]:
     """Dùng Gemini API trích xuất đa dạng bài tập (Trắc nghiệm, Đúng/Sai, Điền khuyết, Tự luận) kèm tự cắt hình."""
     client = get_gemini_client()
     if client is None:
@@ -125,7 +125,7 @@ Quy tắc bắt buộc:
 """
 
     fallback_models = [model_name]
-    for m in ["gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-pro"]:
+    for m in ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-3.5-flash-lite"]:
         if m not in fallback_models:
             fallback_models.append(m)
 
@@ -1035,7 +1035,7 @@ with tab_ai:
 
     col_m1, col_m2 = st.columns([2, 2])
     with col_m1:
-        model_choice = st.selectbox("Mô hình Gemini:", ["gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-pro"])
+        model_choice = st.selectbox("Mô hình Gemini:", ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-3.5-flash-lite"])
     with col_m2:
         ocr_mode = st.radio("Khi bóc tách xong:", ["Thay thế danh sách hiện tại", "Nối thêm vào cuối"], horizontal=True)
 
