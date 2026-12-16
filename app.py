@@ -11,6 +11,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import streamlit as st
+from streamlit_paste_button import paste_image_button
 from google import genai
 from google.genai import types
 from pptx import Presentation
@@ -764,7 +765,6 @@ def build_docx(questions: list[dict], include_solutions: bool = True, exam_title
     """Xuất file Word (.docx) chuẩn đề thi Toán (Times New Roman 13pt, giữ $...$ tương thích MathType)."""
     doc = Document()
 
-    # Khổ giấy A4 & lề chuẩn đề thi
     for sec in doc.sections:
         sec.page_width = DocxCm(21.0)
         sec.page_height = DocxCm(29.7)
@@ -787,7 +787,6 @@ def build_docx(questions: list[dict], include_solutions: bool = True, exam_title
         r.font.color.rgb = DocxRGBColor(0, 0, 0)
         return r
 
-    # Tiêu đề đề thi
     p_title = doc.add_paragraph()
     p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p_title.paragraph_format.space_after = DocxPt(4)
@@ -798,7 +797,6 @@ def build_docx(questions: list[dict], include_solutions: bool = True, exam_title
     p_sub.paragraph_format.space_after = DocxPt(12)
     add_run_tnr(p_sub, f"(Tổng số: {len(questions)} câu — Công thức dạng $...$ hỗ trợ chuyển đổi MathType Toggle TeX)", italic=True, size=11)
 
-    # PHẦN I: ĐỀ BÀI
     for i, q in enumerate(questions, start=1):
         q_type = q.get("type", "mcq")
         q_text = normalize_plain_text_and_math(q.get("question", ""))
@@ -816,7 +814,6 @@ def build_docx(questions: list[dict], include_solutions: bool = True, exam_title
                 p_ex.paragraph_format.left_indent = DocxCm(0.5)
                 add_run_tnr(p_ex, extra_ln)
 
-        # Chèn hình gốc (nếu có)
         if q.get("figure_bytes"):
             p_img = doc.add_paragraph()
             p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -853,7 +850,6 @@ def build_docx(questions: list[dict], include_solutions: bool = True, exam_title
             p_fb.paragraph_format.space_after = DocxPt(4)
             add_run_tnr(p_fb, "Đáp án: ........................................................................", italic=True)
 
-    # PHẦN II: ĐÁP ÁN & HƯỚNG DẪN GIẢI CHI TIẾT
     if include_solutions:
         doc.add_page_break()
         p_sol_hdr = doc.add_paragraph()
@@ -945,7 +941,7 @@ with st.sidebar:
 
 # --- GIAO DIỆN CHÍNH ---
 st.title("Trình tạo Slide (.pptx) & Đề Word (.docx) Bài Tập Toán")
-st.caption("Hỗ trợ: Trắc nghiệm • Đúng/Sai • Điền vào chỗ trống (...) • Tự luận | Tự động đọc Ảnh/PDF & cắt hình gốc")
+st.caption("Hỗ trợ: Trắc nghiệm • Đúng/Sai • Điền vào chỗ trống (...) • Tự luận | Tự động đọc Ảnh/PDF, dán Clipboard & cắt hình gốc")
 
 tab_ai, tab_manual, tab_crop = st.tabs([
     "1. Đọc đề từ Ảnh / PDF (Gemini AI)",
@@ -959,16 +955,38 @@ with tab_ai:
         type=["png", "jpg", "jpeg", "pdf"],
         key="ai_ocr_uploader",
     )
+
+    paste_result = paste_image_button(
+        label="📋 Hoặc bấm vào đây để dán ảnh từ Clipboard (Ctrl + V)",
+        background_color="#1E3A8A",
+        hover_background_color="#1D4ED8",
+        text_color="#FFFFFF",
+        key="paste_ai_img",
+    )
+
+    img_bytes_to_process = None
+    mime_to_process = None
+
+    if ai_file is not None:
+        img_bytes_to_process = ai_file.getvalue()
+        mime_to_process = ai_file.type
+    elif paste_result is not None and paste_result.image_data is not None:
+        buf = io.BytesIO()
+        paste_result.image_data.save(buf, format="PNG")
+        img_bytes_to_process = buf.getvalue()
+        mime_to_process = "image/png"
+        st.image(paste_result.image_data, caption="Ảnh vừa dán từ Clipboard", width=380)
+
     col_m1, col_m2 = st.columns([2, 2])
     with col_m1:
         model_choice = st.selectbox("Mô hình Gemini:", ["gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-pro"])
     with col_m2:
         ocr_mode = st.radio("Khi bóc tách xong:", ["Thay thế danh sách hiện tại", "Nối thêm vào cuối"], horizontal=True)
 
-    if ai_file is not None and st.button("Bóc tách toàn bộ bài tập & hình vẽ bằng AI", type="primary"):
+    if img_bytes_to_process is not None and st.button("Bóc tách toàn bộ bài tập & hình vẽ bằng AI", type="primary"):
         with st.spinner("Đang nhận diện dạng bài, chuyển công thức LaTeX, cắt hình gốc và giải chi tiết..."):
             try:
-                extracted = extract_quiz_with_gemini(ai_file.getvalue(), ai_file.type, model_name=model_choice)
+                extracted = extract_quiz_with_gemini(img_bytes_to_process, mime_to_process, model_name=model_choice)
                 if ocr_mode == "Thay thế danh sách hiện tại":
                     st.session_state.questions = extracted
                 else:
