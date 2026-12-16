@@ -132,12 +132,23 @@ def render_latex_png(tex: str, font_pt: int = 32, color: str = "#000000"):
 
 
 def normalize_plain_text_and_math(raw: str) -> str:
-    """Tự động bọc $...$ cho các ký hiệu tập hợp và số mũ bị AI quên bọc."""
+    """Tự động sửa lỗi thiếu dấu $, thiếu } của tập hợp và bọc $...$ cho công thức."""
+    raw = raw.strip()
+    raw = re.sub(r"\\\{([^}]*?)\\(?=\s*\$|\s*$)", r"\\{\1\\}", raw)
+    if raw.count("$") % 2 == 1:
+        if raw.endswith("."):
+            raw = raw[:-1] + "$."
+        else:
+            raw = raw + "$"
+
     segments = re.split(r"(\$[^$]+\$)", raw)
     out = []
     for seg in segments:
         if seg.startswith("$") and seg.endswith("$"):
-            out.append(seg)
+            inner = seg[1:-1]
+            if inner.count(r"\{") > inner.count(r"\}"):
+                inner += r"\}" * (inner.count(r"\{") - inner.count(r"\}"))
+            out.append(f"${inner}$")
         else:
             seg = re.sub(r"(\\\{[^}]+\\\})", r"$\1$", seg)
             seg = re.sub(r"\b(\d+)\s*(mm|cm|dm|m|km)\^(\d+)\b", r"$\1\\mathrm{\2}^{\3}$", seg)
@@ -179,8 +190,9 @@ def draw_rich_line(slide, raw_text, left, top, max_width, line_height, font_pt, 
 
     for kind, val in items:
         if kind == "txt":
-            est_w = max(0.2, len(val) * char_w + 0.12)
-            if cur_x + est_w > left + max_width and cur_x > left:
+            est_w = max(0.18, len(val) * char_w + 0.10)
+            is_punct = val.strip() in {".", ",", ";", ":", ")"}
+            if not is_punct and cur_x + est_w > left + max_width and cur_x > left:
                 cur_x = left
                 top += line_height
             tb = slide.shapes.add_textbox(Inches(cur_x), Inches(top), Inches(est_w), Inches(line_height))
@@ -216,6 +228,10 @@ def draw_rich_line(slide, raw_text, left, top, max_width, line_height, font_pt, 
                 r.font.color.rgb = color_rgb
                 cur_x += len(fallback_txt) * char_w
             else:
+                if w_in > max_width:
+                    scale = max_width / w_in
+                    w_in = max_width
+                    h_in = h_in * scale
                 if cur_x + w_in > left + max_width and cur_x > left:
                     cur_x = left
                     top += line_height
@@ -265,7 +281,7 @@ def place_figure_in_box(slide, fig_bytes, left, top, width, height, c_white, c_b
 
 
 def build_pptx(questions: list[dict]) -> bytes:
-    """Dựng file PowerPoint 16:9 (2 slide/câu) cho cả 4 dạng bài tập Toán."""
+    """Dựng file PowerPoint 16:9 (tự tách nhiều slide cho lời giải dài) cho cả 4 dạng bài tập Toán."""
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
@@ -276,7 +292,7 @@ def build_pptx(questions: list[dict]) -> bytes:
     c_navy = RGBColor(30, 58, 138)
     c_blue_bg = RGBColor(239, 246, 255)
     c_blue_bdr = RGBColor(147, 197, 253)
-    c_black = RGBColor(0, 0, 0)         # Đen tuyền cho toàn bộ đề bài & hướng dẫn giải
+    c_black = RGBColor(0, 0, 0)
     c_bdr = RGBColor(203, 213, 225)
     c_green_hdr = RGBColor(22, 101, 52)
     c_green_bg = RGBColor(220, 252, 231)
@@ -434,7 +450,7 @@ def build_pptx(questions: list[dict]) -> bytes:
                 place_figure_in_box(s1, fig_bytes, 0.55 + text_w + 0.22, 0.88, 12.23 - text_w - 0.22, 6.32, c_white, c_bdr)
 
         # =====================================================================
-        # SLIDE 2: ĐÁP ÁN & LỜI GIẢI CHI TIẾT
+        # SLIDE 2: ĐÁP ÁN & LỜI GIẢI CHI TIẾT (Tự tách nhiều trang nếu dài)
         # =====================================================================
         s2 = prs.slides.add_slide(blank)
         s2.background.fill.solid()
@@ -461,7 +477,6 @@ def build_pptx(questions: list[dict]) -> bytes:
         hr2.font.bold = True
         hr2.font.color.rgb = c_white
 
-        # Nhắc lại đề bằng màu đen tuyền
         recap_txt = q["question"].splitlines()[0] if q["question"] else ""
         recap_end = draw_rich_line(s2, recap_txt, 0.55, 0.82, 12.23, 0.40, 20, c_black, "#000000", bold=False)
 
@@ -529,33 +544,72 @@ def build_pptx(questions: list[dict]) -> bytes:
         else:
             sol_top = recap_end + 0.16
 
-        # Khung Lời giải chi tiết (toàn bộ chữ màu đen tuyền)
+        # Chia trang tự động cho lời giải
+        sol_lines = [ln.strip() for ln in q.get("solution", "").splitlines() if ln.strip()]
         sol_h = max(1.6, 7.22 - sol_top)
+        line_h_1 = 0.46 if has_fig else 0.50
+        max_lines_page1 = max(2, int((sol_h - 0.65) / line_h_1))
+        max_lines_next = 11
+
+        pages = []
+        if sol_lines:
+            pages.append(sol_lines[:max_lines_page1])
+            rem = sol_lines[max_lines_page1:]
+            while rem:
+                pages.append(rem[:max_lines_next])
+                rem = rem[max_lines_next:]
+        else:
+            pages.append([])
+
+        first_sol_text = "\n".join(pages[0])
         if has_fig:
             sol_w = 7.75
             add_card(s2, 0.55, sol_top, sol_w, sol_h, c_blue_bg, c_blue_bdr, 1.75)
-            lbl = s2.shapes.add_textbox(Inches(0.8), Inches(sol_top + 0.12), Inches(4.5), Inches(0.38))
+            lbl = s2.shapes.add_textbox(Inches(0.8), Inches(sol_top + 0.12), Inches(5.0), Inches(0.38))
             lr = lbl.text_frame.paragraphs[0].add_run()
-            lr.text = "HƯỚNG DẪN GIẢI:"
+            lr.text = "HƯỚNG DẪN GIẢI:" if len(pages) == 1 else f"HƯỚNG DẪN GIẢI (Trang 1/{len(pages)}):"
             lr.font.name = "Calibri"
             lr.font.size = Pt(20)
             lr.font.bold = True
             lr.font.color.rgb = c_black
             draw_multiline_rich(
-                s2, q.get("solution", ""), 0.80, sol_top + 0.54, sol_w - 0.50, 0.46, 23, c_black, "#000000", bold=False, max_y=7.10
+                s2, first_sol_text, 0.80, sol_top + 0.54, sol_w - 0.50, line_h_1, 23, c_black, "#000000", bold=False, max_y=7.12
             )
             place_figure_in_box(s2, fig_bytes, 0.55 + sol_w + 0.22, sol_top, 12.23 - sol_w - 0.22, sol_h, c_white, c_bdr)
         else:
             add_card(s2, 0.55, sol_top, 12.23, sol_h, c_blue_bg, c_blue_bdr, 1.75)
-            lbl = s2.shapes.add_textbox(Inches(0.82), Inches(sol_top + 0.14), Inches(4.5), Inches(0.40))
+            lbl = s2.shapes.add_textbox(Inches(0.82), Inches(sol_top + 0.14), Inches(5.5), Inches(0.40))
             lr = lbl.text_frame.paragraphs[0].add_run()
-            lr.text = "HƯỚNG DẪN GIẢI:"
+            lr.text = "HƯỚNG DẪN GIẢI:" if len(pages) == 1 else f"HƯỚNG DẪN GIẢI (Trang 1/{len(pages)}):"
             lr.font.name = "Calibri"
             lr.font.size = Pt(21)
             lr.font.bold = True
             lr.font.color.rgb = c_black
             draw_multiline_rich(
-                s2, q.get("solution", ""), 0.82, sol_top + 0.58, 11.70, 0.50, 25, c_black, "#000000", bold=False, max_y=7.10
+                s2, first_sol_text, 0.82, sol_top + 0.58, 11.70, line_h_1, 24, c_black, "#000000", bold=False, max_y=7.12
+            )
+
+        # Tạo thêm slide tiếp theo nếu lời giải nhiều hơn 1 trang
+        for p_idx, p_lines in enumerate(pages[1:], start=2):
+            s_ext = prs.slides.add_slide(blank)
+            s_ext.background.fill.solid()
+            s_ext.background.fill.fore_color.rgb = c_bg
+
+            hdr_e = add_card(s_ext, 0.5, 0.2, 12.333, 0.52, c_green_hdr, c_green_hdr, 0)
+            hdr_e.adjustments[0] = 0.2
+            htfe = hdr_e.text_frame
+            htfe.margin_left = Inches(0.25)
+            htfe.vertical_anchor = MSO_ANCHOR.MIDDLE
+            hre = htfe.paragraphs[0].add_run()
+            hre.text = f"HƯỚNG DẪN GIẢI — CÂU {i} (TIẾP THEO — TRANG {p_idx}/{len(pages)})"
+            hre.font.name = "Calibri"
+            hre.font.size = Pt(18)
+            hre.font.bold = True
+            hre.font.color.rgb = c_white
+
+            add_card(s_ext, 0.55, 0.88, 12.23, 6.34, c_blue_bg, c_blue_bdr, 1.75)
+            draw_multiline_rich(
+                s_ext, "\n".join(p_lines), 0.82, 1.08, 11.70, 0.52, 24, c_black, "#000000", bold=False, max_y=7.12
             )
 
     out = io.BytesIO()
