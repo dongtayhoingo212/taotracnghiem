@@ -1,6 +1,7 @@
 streamlit
 google-genai
 python-pptx
+python-docx
 matplotlib
 Pillow
 numpy
