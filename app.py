@@ -377,21 +377,21 @@ def parse_rich_text(raw: str):
 
 
 def _estimate_text_width(text: str, font_pt: int, bold: bool = False) -> float:
-    """Ước lượng độ rộng chuỗi chữ Calibri tiếng Việt chính xác theo từng nhóm ký tự."""
+    """Ước lượng độ rộng chuỗi chữ Calibri tiếng Việt sát thực tế để tránh đè công thức."""
     pt_to_in = 1.0 / 72.0
-    scale = 1.05 if bold else 1.0
+    scale = 1.08 if bold else 1.0
     narrow = set("iltjfr1.,;:!'\"|()[] ")
     wide = set("mwMWĐÔƠƯÂÊĂ")
     total = 0.0
     for ch in text:
         if ch in narrow:
-            total += 0.27
+            total += 0.30
         elif ch in wide:
-            total += 0.68
+            total += 0.76
         elif ch.isupper():
-            total += 0.54
+            total += 0.63
         else:
-            total += 0.44
+            total += 0.52
     return total * font_pt * pt_to_in * scale
 
 
@@ -446,6 +446,8 @@ def draw_rich_line(slide, raw_text, left, top, max_width, line_height, font_pt, 
                 _add_txt_box(fallback_txt, cur_x, top, est_w, font_name="Cambria Math")
                 cur_x += est_w
             else:
+                if cur_x > left:
+                    cur_x += 0.06
                 if w_in > max_width:
                     scale = max_width / w_in
                     w_in = max_width
@@ -455,7 +457,7 @@ def draw_rich_line(slide, raw_text, left, top, max_width, line_height, font_pt, 
                     top += line_height
                 pic_y = top + max(0.0, (line_height - h_in) / 2.0)
                 slide.shapes.add_picture(buf, Inches(cur_x), Inches(pic_y), width=Inches(w_in), height=Inches(h_in))
-                cur_x += w_in + 0.04
+                cur_x += w_in + 0.05
 
     return top + line_height
 
