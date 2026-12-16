@@ -115,7 +115,7 @@ Quy tắc bắt buộc:
 4. Với `fill_blank`: giữ dấu `...` trong `question` và điền kết quả chính xác vào `answer`.
 5. Với `essay`: trình bày đề bài rõ ràng trong `question`, giải chi tiết từng bước trong `solution`.
 6. Quy tắc `figure_box`: Nếu câu có hình minh họa (hình học, biểu đồ, bảng số liệu, dãy chữ cái minh họa), trả về tọa độ khung bao quanh trọn vẹn hình theo thang 0–1000 `[ymin, xmin, ymax, xmax]`. Nếu không có hình, đặt `null`.
-7. Toàn bộ công thức toán học đặt trong cặp dấu `$ ... $`. KHÔNG đặt chữ tiếng Việt có dấu bên trong `$ ... $`.
+7. Toàn bộ công thức toán học, tập hợp ($\\{1; 3\\}$), số mũ ($20\\mathrm{cm}^2$) PHẢI đặt trong cặp dấu `$ ... $`. KHÔNG đặt chữ tiếng Việt có dấu bên trong `$ ... $`.
 """
 
     fallback_models = [model_name]
@@ -277,7 +277,7 @@ def latex_to_unicode_fallback(tex: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def render_latex_png(tex: str, font_pt: int = 32, color: str = "#0F172A"):
+def render_latex_png(tex: str, font_pt: int = 32, color: str = "#000000"):
     dpi = 350
     safe_tex = clean_tex_for_matplotlib(tex)
     fig = plt.figure(figsize=(0.1, 0.1), dpi=dpi)
@@ -317,7 +317,24 @@ def render_latex_png(tex: str, font_pt: int = 32, color: str = "#0F172A"):
         return None, 0.0, 0.0
 
 
+def normalize_plain_text_and_math(raw: str) -> str:
+    """Tự động bọc $...$ cho các ký hiệu tập hợp và số mũ bị AI quên bọc."""
+    segments = re.split(r"(\$[^$]+\$)", raw)
+    out = []
+    for seg in segments:
+        if seg.startswith("$") and seg.endswith("$"):
+            out.append(seg)
+        else:
+            seg = re.sub(r"(\\\{[^}]+\\\})", r"$\1$", seg)
+            seg = re.sub(r"\b(\d+)\s*(mm|cm|dm|m|km)\^(\d+)\b", r"$\1\\mathrm{\2}^{\3}$", seg)
+            seg = re.sub(r"\b([a-zA-Z])\^(\d+)\b", r"$\1^{\2}$", seg)
+            seg = seg.replace(r"\{", "{").replace(r"\}", "}")
+            out.append(seg)
+    return "".join(out)
+
+
 def parse_rich_text(raw: str):
+    raw = normalize_plain_text_and_math(raw)
     parts = []
     idx = 0
     n = len(raw)
@@ -444,8 +461,7 @@ def build_pptx(questions: list[dict]) -> bytes:
     c_navy = RGBColor(30, 58, 138)
     c_blue_bg = RGBColor(239, 246, 255)
     c_blue_bdr = RGBColor(147, 197, 253)
-    c_dark = RGBColor(15, 23, 42)
-    c_mid = RGBColor(71, 85, 105)
+    c_black = RGBColor(0, 0, 0)         # Đen tuyền cho toàn bộ đề bài & hướng dẫn giải
     c_bdr = RGBColor(203, 213, 225)
     c_green_hdr = RGBColor(22, 101, 52)
     c_green_bg = RGBColor(220, 252, 231)
@@ -453,7 +469,6 @@ def build_pptx(questions: list[dict]) -> bytes:
     c_green_txt = RGBColor(20, 83, 45)
     c_red_bg = RGBColor(254, 226, 226)
     c_red_bdr = RGBColor(220, 38, 38)
-    c_red_txt = RGBColor(153, 27, 27)
     c_amber_bg = RGBColor(254, 243, 199)
     c_amber_bdr = RGBColor(217, 119, 6)
     c_dim_bg = RGBColor(241, 245, 249)
@@ -484,10 +499,9 @@ def build_pptx(questions: list[dict]) -> bytes:
         hr.font.bold = True
         hr.font.color.rgb = c_white
 
-        # --- DẠNG 1: TRẮC NGHIỆM 4 LỰA CHỌN ---
         if q_type == "mcq":
             q_end_y = draw_multiline_rich(
-                s1, q["question"], 0.55, 0.84, 12.23, 0.54, 30, c_dark, "#0F172A", bold=True, max_y=3.2
+                s1, q["question"], 0.55, 0.84, 12.23, 0.54, 30, c_black, "#000000", bold=True, max_y=3.2
             )
             content_top = max(1.95, q_end_y + 0.18)
             avail_h = 7.22 - content_top
@@ -514,7 +528,7 @@ def build_pptx(questions: list[dict]) -> bytes:
                     br.font.color.rgb = c_white
                     draw_rich_line(
                         s1, q["options"][idx], 0.72 + b_sz + 0.22, cy + (card_h - 0.55) / 2.0,
-                        opt_w - b_sz - 0.45, 0.55, 28, c_dark, "#0F172A", bold=True
+                        opt_w - b_sz - 0.45, 0.55, 28, c_black, "#000000", bold=True
                     )
             else:
                 gap_x, gap_y = 0.35, 0.26
@@ -540,13 +554,12 @@ def build_pptx(questions: list[dict]) -> bytes:
                     br.font.color.rgb = c_white
                     draw_rich_line(
                         s1, q["options"][idx], cx + 0.22 + b_sz + 0.25, cy + (card_h - 0.62) / 2.0,
-                        card_w - b_sz - 0.60, 0.62, 32, c_dark, "#0F172A", bold=True
+                        card_w - b_sz - 0.60, 0.62, 32, c_black, "#000000", bold=True
                     )
 
-        # --- DẠNG 2: ĐÚNG / SAI ---
         elif q_type == "true_false":
             q_end_y = draw_multiline_rich(
-                s1, q["question"], 0.55, 0.84, 12.23, 0.50, 28, c_dark, "#0F172A", bold=True, max_y=2.6
+                s1, q["question"], 0.55, 0.84, 12.23, 0.50, 28, c_black, "#000000", bold=True, max_y=2.6
             )
             content_top = max(1.85, q_end_y + 0.16)
             avail_h = 7.22 - content_top
@@ -564,7 +577,7 @@ def build_pptx(questions: list[dict]) -> bytes:
                 prefix = SUB_LETTERS[idx] if idx < len(SUB_LETTERS) else f"{idx+1})"
                 draw_rich_line(
                     s1, f"{prefix} {st_item['text']}", 0.78, ry + (row_h - 0.50) / 2.0,
-                    row_w - 2.15, 0.50, 24, c_dark, "#0F172A", bold=False
+                    row_w - 2.15, 0.50, 24, c_black, "#000000", bold=False
                 )
                 box_tf = add_card(s1, 0.55 + row_w - 1.70, ry + (row_h - 0.54) / 2.0, 1.50, 0.54, c_dim_bg, c_bdr, 1.2)
                 btf = box_tf.text_frame
@@ -575,13 +588,12 @@ def build_pptx(questions: list[dict]) -> bytes:
                 br.font.name = "Calibri"
                 br.font.size = Pt(20)
                 br.font.bold = True
-                br.font.color.rgb = c_mid
+                br.font.color.rgb = c_black
 
-        # --- DẠNG 3: ĐIỀN VÀO CHỖ TRỐNG (...) ---
         elif q_type == "fill_blank":
             text_w = 7.4 if has_fig else 12.23
             q_end_y = draw_multiline_rich(
-                s1, q["question"], 0.55, 0.95, text_w, 0.62, 32, c_dark, "#0F172A", bold=True, max_y=5.2
+                s1, q["question"], 0.55, 0.95, text_w, 0.62, 32, c_black, "#000000", bold=True, max_y=5.2
             )
             if has_fig:
                 place_figure_in_box(s1, fig_bytes, 0.55 + text_w + 0.25, 0.95, 12.23 - text_w - 0.25, 6.20, c_white, c_bdr)
@@ -595,14 +607,13 @@ def build_pptx(questions: list[dict]) -> bytes:
             ar.font.name = "Calibri"
             ar.font.size = Pt(28)
             ar.font.bold = True
-            ar.font.color.rgb = c_dark
+            ar.font.color.rgb = c_black
 
-        # --- DẠNG 4: TỰ LUẬN ---
         else:
             text_w = 7.55 if has_fig else 12.23
             add_card(s1, 0.55, 0.88, text_w, 6.32, c_white, c_blue_bdr, 1.75)
             draw_multiline_rich(
-                s1, q["question"], 0.85, 1.15, text_w - 0.60, 0.58, 28, c_dark, "#0F172A", bold=True, max_y=6.95
+                s1, q["question"], 0.85, 1.15, text_w - 0.60, 0.58, 28, c_black, "#000000", bold=True, max_y=6.95
             )
             if has_fig:
                 place_figure_in_box(s1, fig_bytes, 0.55 + text_w + 0.22, 0.88, 12.23 - text_w - 0.22, 6.32, c_white, c_bdr)
@@ -635,9 +646,9 @@ def build_pptx(questions: list[dict]) -> bytes:
         hr2.font.bold = True
         hr2.font.color.rgb = c_white
 
-        # Recap đề ngắn gọn
-        recap_txt = q["question"].splitlines()[0]
-        recap_end = draw_rich_line(s2, recap_txt, 0.55, 0.82, 12.23, 0.40, 20, c_mid, "#475569", bold=False)
+        # Nhắc lại đề bằng màu đen tuyền
+        recap_txt = q["question"].splitlines()[0] if q["question"] else ""
+        recap_end = draw_rich_line(s2, recap_txt, 0.55, 0.82, 12.23, 0.40, 20, c_black, "#000000", bold=False)
 
         if q_type == "mcq":
             row_top, row_h, opt_gap = recap_end + 0.12, 0.92, 0.18
@@ -676,7 +687,7 @@ def build_pptx(questions: list[dict]) -> bytes:
                 prefix = SUB_LETTERS[idx] if idx < len(SUB_LETTERS) else f"{idx+1})"
                 draw_rich_line(
                     s2, f"{prefix} {st_item['text']}", 0.78, cur_y + (rh - 0.42) / 2.0,
-                    10.2, 0.42, 21, c_dark, "#0F172A", bold=False
+                    10.2, 0.42, 21, c_black, "#000000", bold=False
                 )
                 bdg = add_card(s2, 11.20, cur_y + (rh - 0.46) / 2.0, 1.38, 0.46, c_green_bdr if is_t else c_red_bdr, c_green_bdr if is_t else c_red_bdr, 0)
                 btf = bdg.text_frame
@@ -703,7 +714,7 @@ def build_pptx(questions: list[dict]) -> bytes:
         else:
             sol_top = recap_end + 0.16
 
-        # Khung Lời giải chi tiết (dùng chung cho cả 4 dạng)
+        # Khung Lời giải chi tiết (toàn bộ chữ màu đen tuyền)
         sol_h = max(1.6, 7.22 - sol_top)
         if has_fig:
             sol_w = 7.75
@@ -714,9 +725,9 @@ def build_pptx(questions: list[dict]) -> bytes:
             lr.font.name = "Calibri"
             lr.font.size = Pt(20)
             lr.font.bold = True
-            lr.font.color.rgb = c_navy
+            lr.font.color.rgb = c_black
             draw_multiline_rich(
-                s2, q.get("solution", ""), 0.80, sol_top + 0.54, sol_w - 0.50, 0.46, 23, c_dark, "#0F172A", bold=False, max_y=7.10
+                s2, q.get("solution", ""), 0.80, sol_top + 0.54, sol_w - 0.50, 0.46, 23, c_black, "#000000", bold=False, max_y=7.10
             )
             place_figure_in_box(s2, fig_bytes, 0.55 + sol_w + 0.22, sol_top, 12.23 - sol_w - 0.22, sol_h, c_white, c_bdr)
         else:
@@ -727,9 +738,9 @@ def build_pptx(questions: list[dict]) -> bytes:
             lr.font.name = "Calibri"
             lr.font.size = Pt(21)
             lr.font.bold = True
-            lr.font.color.rgb = c_navy
+            lr.font.color.rgb = c_black
             draw_multiline_rich(
-                s2, q.get("solution", ""), 0.82, sol_top + 0.58, 11.70, 0.50, 25, c_dark, "#0F172A", bold=False, max_y=7.10
+                s2, q.get("solution", ""), 0.82, sol_top + 0.58, 11.70, 0.50, 25, c_black, "#000000", bold=False, max_y=7.10
             )
 
     out = io.BytesIO()
