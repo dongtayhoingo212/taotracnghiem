@@ -182,51 +182,75 @@ def parse_rich_text(raw: str):
     return parts
 
 
+def _estimate_text_width(text: str, font_pt: int, bold: bool = False) -> float:
+    """Ước lượng độ rộng chuỗi chữ Calibri tiếng Việt chính xác theo từng nhóm ký tự."""
+    pt_to_in = 1.0 / 72.0
+    scale = 1.05 if bold else 1.0
+    narrow = set("iltjfr1.,;:!'\"|()[] ")
+    wide = set("mwMWĐÔƠƯÂÊĂ")
+    total = 0.0
+    for ch in text:
+        if ch in narrow:
+            total += 0.27
+        elif ch in wide:
+            total += 0.68
+        elif ch.isupper():
+            total += 0.54
+        else:
+            total += 0.44
+    return total * font_pt * pt_to_in * scale
+
+
 def draw_rich_line(slide, raw_text, left, top, max_width, line_height, font_pt, color_rgb, color_hex, bold=False):
     items = parse_rich_text(raw_text)
     cur_x = left
-    pt_to_in = 1.0 / 72.0
-    char_w = font_pt * pt_to_in * (0.50 if bold else 0.47)
+
+    def _add_txt_box(txt_str, x_pos, y_pos, width_in, font_name="Calibri"):
+        tb = slide.shapes.add_textbox(Inches(x_pos), Inches(y_pos), Inches(max(0.15, width_in + 0.08)), Inches(line_height))
+        tf = tb.text_frame
+        tf.word_wrap = False
+        tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+        tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+        r = tf.paragraphs[0].add_run()
+        r.text = txt_str
+        r.font.name = font_name
+        r.font.size = Pt(font_pt)
+        r.font.bold = bold
+        r.font.color.rgb = color_rgb
 
     for kind, val in items:
         if kind == "txt":
-            est_w = max(0.18, len(val) * char_w + 0.10)
-            is_punct = val.strip() in {".", ",", ";", ":", ")"}
-            if not is_punct and cur_x + est_w > left + max_width and cur_x > left:
-                cur_x = left
-                top += line_height
-            tb = slide.shapes.add_textbox(Inches(cur_x), Inches(top), Inches(est_w), Inches(line_height))
-            tf = tb.text_frame
-            tf.word_wrap = False
-            tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
-            tf.vertical_anchor = MSO_ANCHOR.MIDDLE
-            r = tf.paragraphs[0].add_run()
-            r.text = val
-            r.font.name = "Calibri"
-            r.font.size = Pt(font_pt)
-            r.font.bold = bold
-            r.font.color.rgb = color_rgb
-            cur_x += len(val) * char_w
+            tokens = re.findall(r"\S+\s*|\s+", val)
+            chunk = ""
+            chunk_w = 0.0
+            for tok in tokens:
+                tok_w = _estimate_text_width(tok, font_pt, bold)
+                is_punct = tok.strip() in {".", ",", ";", ":", ")"}
+                if not is_punct and cur_x + chunk_w + tok_w > left + max_width and (cur_x > left or chunk):
+                    if chunk:
+                        _add_txt_box(chunk, cur_x, top, chunk_w)
+                        chunk = ""
+                        chunk_w = 0.0
+                    cur_x = left
+                    top += line_height
+                    tok = tok.lstrip()
+                    tok_w = _estimate_text_width(tok, font_pt, bold)
+                chunk += tok
+                chunk_w += tok_w
+            if chunk:
+                _add_txt_box(chunk, cur_x, top, chunk_w)
+                cur_x += chunk_w
+
         elif kind == "tex":
             buf, w_in, h_in = render_latex_png(val, font_pt=font_pt, color=color_hex)
             if buf is None:
                 fallback_txt = latex_to_unicode_fallback(val)
-                est_w = max(0.2, len(fallback_txt) * char_w + 0.14)
+                est_w = _estimate_text_width(fallback_txt, font_pt, bold)
                 if cur_x + est_w > left + max_width and cur_x > left:
                     cur_x = left
                     top += line_height
-                tb = slide.shapes.add_textbox(Inches(cur_x), Inches(top), Inches(est_w), Inches(line_height))
-                tf = tb.text_frame
-                tf.word_wrap = False
-                tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
-                tf.vertical_anchor = MSO_ANCHOR.MIDDLE
-                r = tf.paragraphs[0].add_run()
-                r.text = fallback_txt
-                r.font.name = "Cambria Math"
-                r.font.size = Pt(font_pt)
-                r.font.bold = bold
-                r.font.color.rgb = color_rgb
-                cur_x += len(fallback_txt) * char_w
+                _add_txt_box(fallback_txt, cur_x, top, est_w, font_name="Cambria Math")
+                cur_x += est_w
             else:
                 if w_in > max_width:
                     scale = max_width / w_in
@@ -237,7 +261,8 @@ def draw_rich_line(slide, raw_text, left, top, max_width, line_height, font_pt, 
                     top += line_height
                 pic_y = top + max(0.0, (line_height - h_in) / 2.0)
                 slide.shapes.add_picture(buf, Inches(cur_x), Inches(pic_y), width=Inches(w_in), height=Inches(h_in))
-                cur_x += w_in + 0.03
+                cur_x += w_in + 0.04
+
     return top + line_height
 
 
@@ -281,7 +306,7 @@ def place_figure_in_box(slide, fig_bytes, left, top, width, height, c_white, c_b
 
 
 def build_pptx(questions: list[dict]) -> bytes:
-    """Dựng file PowerPoint 16:9 (tự tách nhiều slide cho lời giải dài) cho cả 4 dạng bài tập Toán."""
+    """Dựng file PowerPoint 16:9 (tự ngắt dòng & tự tách nhiều slide cho lời giải dài) cho cả 4 dạng bài tập Toán."""
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
