@@ -91,33 +91,48 @@ def render_geometry_code(code_str: str) -> bytes | None:
     """Chạy mã matplotlib do AI sinh ra để tạo ảnh hình học PNG 300 DPI sắc nét."""
     if not code_str or not code_str.strip():
         return None
+
+    # Tự động lọc bỏ các dòng import, plt.show(), plt.subplots() nếu AI lỡ viết vào
+    cleaned_lines = []
+    for ln in code_str.splitlines():
+        s = ln.strip()
+        if (
+            s.startswith("import ")
+            or s.startswith("from ")
+            or "plt.show(" in s
+            or "plt.subplots(" in s
+            or "plt.figure(" in s
+        ):
+            continue
+        cleaned_lines.append(ln)
+    clean_code = "\n".join(cleaned_lines)
+
     fig, ax = plt.subplots(figsize=(5.5, 5.5), dpi=300)
     fig.patch.set_alpha(0.0)
     ax.set_aspect("equal")
     ax.axis("off")
+
     safe_globals = {
         "__builtins__": {
-            "range": range,
-            "len": len,
-            "min": min,
-            "max": max,
-            "abs": abs,
-            "float": float,
-            "int": int,
-            "round": round,
-            "zip": zip,
-            "enumerate": enumerate,
-            "sum": sum,
-            "sorted": sorted,
+            "range": range, "len": len, "min": min, "max": max, "abs": abs,
+            "float": float, "int": int, "round": round, "zip": zip,
+            "enumerate": enumerate, "sum": sum, "sorted": sorted,
+            "list": list, "tuple": tuple, "dict": dict, "set": set,
+            "str": str, "bool": bool, "pow": pow, "any": any, "all": all,
+            "map": map, "filter": filter, "isinstance": isinstance, "print": lambda *a, **k: None,
         },
         "np": np,
         "math": math,
         "plt": plt,
         "patches": patches,
+        "Circle": patches.Circle,
+        "Arc": patches.Arc,
+        "Polygon": patches.Polygon,
+        "FancyArrowPatch": patches.FancyArrowPatch,
     }
     safe_locals = {"fig": fig, "ax": ax}
     try:
-        exec(code_str, safe_globals, safe_locals)
+        exec(clean_code, safe_globals, safe_locals)
         ax.set_aspect("equal")
         ax.axis("off")
         buf = io.BytesIO()
@@ -125,8 +140,9 @@ def render_geometry_code(code_str: str) -> bytes | None:
         plt.close(fig)
         buf.seek(0)
         return buf.getvalue()
-    except Exception:
+    except Exception as exc:
         plt.close(fig)
+        st.warning(f"Mã vẽ hình AI sinh ra có lỗi nhỏ: {exc}")
         return None
 
 
@@ -155,7 +171,7 @@ Lời giải tham khảo:
 
 Quy tắc bắt buộc:
 1. Chỉ trả về DUY NHẤT mã Python thuần (không bọc trong ```python, không giải thích).
-2. Chỉ sử dụng các biến có sẵn: `ax`, `np`, `math`, `patches`. KHÔNG viết lệnh `import`, KHÔNG gọi `plt.show()` hay `plt.subplots()`.
+2. Chỉ sử dụng các biến có sẵn: `ax`, `np`, `math`, `patches`, `Circle`, `Arc`, `Polygon`. KHÔNG viết lệnh `import`, KHÔNG gọi `plt.show()` hay `plt.subplots()`.
 3. Vẽ nét đậm rõ ràng (`linewidth=1.8`), chấm tròn các điểm (`ax.plot(..., 'ko', markersize=4)`), ghi tên điểm rõ không đè lên nét vẽ (`ax.text(..., fontsize=14, fontweight='bold')`), và vẽ ký hiệu góc vuông nếu có.
 """
 
@@ -222,7 +238,7 @@ Yêu cầu cấu trúc JSON cho từng phần tử:
   "answer": "Đáp án cần điền vào chỗ trống (chỉ dùng cho fill_blank)",
   "solution": "Lời giải chi tiết từng bước bằng tiếng Việt, mỗi bước xuống dòng bằng \\n.",
   "figure_box": [ymin, xmin, ymax, xmax],
-  "geometry_code": "Mã Python matplotlib vẽ hình học (chỉ dùng biến ax, np, math, patches có sẵn; KHÔNG import, KHÔNG plt.show()) hoặc null"
+  "geometry_code": "Mã Python matplotlib vẽ hình học (chỉ dùng biến ax, np, math, patches, Circle, Arc, Polygon có sẵn; KHÔNG import, KHÔNG plt.show()) hoặc null"
 }
 
 Quy tắc bắt buộc:
