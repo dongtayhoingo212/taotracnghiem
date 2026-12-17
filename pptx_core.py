@@ -28,7 +28,7 @@ TYPE_LABELS = {
 
 
 def import_questions_json(raw_json: str) -> list[dict]:
-    """Đọc chuỗi JSON (tương thích cả định dạng cũ và 4 dạng bài mới) thành danh sách câu hỏi."""
+    """Đọc chuỗi JSON (tương thích cả định dạng cũ và 4 dạng bài mới kèm hình vẽ lời giải)."""
     data = json.loads(raw_json)
     if not isinstance(data, list):
         raise ValueError("File JSON phải chứa danh sách (mảng) các câu hỏi.")
@@ -38,6 +38,7 @@ def import_questions_json(raw_json: str) -> list[dict]:
         if q_type not in TYPE_LABELS:
             q_type = "mcq"
         fig_bytes = base64.b64decode(item["figure_base64"]) if item.get("figure_base64") else None
+        sol_fig_bytes = base64.b64decode(item["sol_figure_base64"]) if item.get("sol_figure_base64") else None
         opts = [str(x) for x in (item.get("options") or ["", "", "", ""])]
         if len(opts) < 4:
             opts += [""] * (4 - len(opts))
@@ -50,6 +51,7 @@ def import_questions_json(raw_json: str) -> list[dict]:
             "answer": str(item.get("answer", "") or ""),
             "solution": str(item.get("solution", "") or ""),
             "figure_bytes": fig_bytes,
+            "sol_figure_bytes": sol_fig_bytes,
         })
     return loaded
 
@@ -183,21 +185,21 @@ def parse_rich_text(raw: str):
 
 
 def _estimate_text_width(text: str, font_pt: int, bold: bool = False) -> float:
-    """Ước lượng độ rộng chuỗi chữ Calibri tiếng Việt chính xác theo từng nhóm ký tự."""
+    """Ước lượng độ rộng chuỗi chữ Calibri tiếng Việt sát thực tế để tránh đè công thức."""
     pt_to_in = 1.0 / 72.0
-    scale = 1.05 if bold else 1.0
+    scale = 1.08 if bold else 1.0
     narrow = set("iltjfr1.,;:!'\"|()[] ")
     wide = set("mwMWĐÔƠƯÂÊĂ")
     total = 0.0
     for ch in text:
         if ch in narrow:
-            total += 0.27
+            total += 0.30
         elif ch in wide:
-            total += 0.68
+            total += 0.76
         elif ch.isupper():
-            total += 0.54
+            total += 0.63
         else:
-            total += 0.44
+            total += 0.52
     return total * font_pt * pt_to_in * scale
 
 
@@ -252,6 +254,8 @@ def draw_rich_line(slide, raw_text, left, top, max_width, line_height, font_pt, 
                 _add_txt_box(fallback_txt, cur_x, top, est_w, font_name="Cambria Math")
                 cur_x += est_w
             else:
+                if cur_x > left:
+                    cur_x += 0.06
                 if w_in > max_width:
                     scale = max_width / w_in
                     w_in = max_width
@@ -261,7 +265,7 @@ def draw_rich_line(slide, raw_text, left, top, max_width, line_height, font_pt, 
                     top += line_height
                 pic_y = top + max(0.0, (line_height - h_in) / 2.0)
                 slide.shapes.add_picture(buf, Inches(cur_x), Inches(pic_y), width=Inches(w_in), height=Inches(h_in))
-                cur_x += w_in + 0.04
+                cur_x += w_in + 0.05
 
     return top + line_height
 
@@ -306,7 +310,7 @@ def place_figure_in_box(slide, fig_bytes, left, top, width, height, c_white, c_b
 
 
 def build_pptx(questions: list[dict]) -> bytes:
-    """Dựng file PowerPoint 16:9 (tự ngắt dòng & tự tách nhiều slide cho lời giải dài) cho cả 4 dạng bài tập Toán."""
+    """Dựng file PowerPoint 16:9 (tự ngắt dòng, tự tách nhiều slide & chèn hình vẽ lời giải)."""
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
@@ -475,8 +479,11 @@ def build_pptx(questions: list[dict]) -> bytes:
                 place_figure_in_box(s1, fig_bytes, 0.55 + text_w + 0.22, 0.88, 12.23 - text_w - 0.22, 6.32, c_white, c_bdr)
 
         # =====================================================================
-        # SLIDE 2: ĐÁP ÁN & LỜI GIẢI CHI TIẾT (Tự tách nhiều trang nếu dài)
+        # SLIDE 2: ĐÁP ÁN & LỜI GIẢI CHI TIẾT (Kèm hình tự vẽ nếu là bài hình học)
         # =====================================================================
+        sol_fig = q.get("sol_figure_bytes") or fig_bytes
+        has_sol_fig = sol_fig is not None
+
         s2 = prs.slides.add_slide(blank)
         s2.background.fill.solid()
         s2.background.fill.fore_color.rgb = c_bg
@@ -572,7 +579,7 @@ def build_pptx(questions: list[dict]) -> bytes:
         # Chia trang tự động cho lời giải
         sol_lines = [ln.strip() for ln in q.get("solution", "").splitlines() if ln.strip()]
         sol_h = max(1.6, 7.22 - sol_top)
-        line_h_1 = 0.46 if has_fig else 0.50
+        line_h_1 = 0.46 if has_sol_fig else 0.50
         max_lines_page1 = max(2, int((sol_h - 0.65) / line_h_1))
         max_lines_next = 11
 
@@ -587,7 +594,7 @@ def build_pptx(questions: list[dict]) -> bytes:
             pages.append([])
 
         first_sol_text = "\n".join(pages[0])
-        if has_fig:
+        if has_sol_fig:
             sol_w = 7.75
             add_card(s2, 0.55, sol_top, sol_w, sol_h, c_blue_bg, c_blue_bdr, 1.75)
             lbl = s2.shapes.add_textbox(Inches(0.8), Inches(sol_top + 0.12), Inches(5.0), Inches(0.38))
@@ -598,9 +605,9 @@ def build_pptx(questions: list[dict]) -> bytes:
             lr.font.bold = True
             lr.font.color.rgb = c_black
             draw_multiline_rich(
-                s2, first_sol_text, 0.80, sol_top + 0.54, sol_w - 0.50, line_h_1, 23, c_black, "#000000", bold=False, max_y=7.12
+                s2, first_sol_text, 0.80, sol_top + 0.54, sol_w - 0.50, line_h_1, 22, c_black, "#000000", bold=False, max_y=7.12
             )
-            place_figure_in_box(s2, fig_bytes, 0.55 + sol_w + 0.22, sol_top, 12.23 - sol_w - 0.22, sol_h, c_white, c_bdr)
+            place_figure_in_box(s2, sol_fig, 0.55 + sol_w + 0.22, sol_top, 12.23 - sol_w - 0.22, sol_h, c_white, c_bdr)
         else:
             add_card(s2, 0.55, sol_top, 12.23, sol_h, c_blue_bg, c_blue_bdr, 1.75)
             lbl = s2.shapes.add_textbox(Inches(0.82), Inches(sol_top + 0.14), Inches(5.5), Inches(0.40))
@@ -632,10 +639,18 @@ def build_pptx(questions: list[dict]) -> bytes:
             hre.font.bold = True
             hre.font.color.rgb = c_white
 
-            add_card(s_ext, 0.55, 0.88, 12.23, 6.34, c_blue_bg, c_blue_bdr, 1.75)
-            draw_multiline_rich(
-                s_ext, "\n".join(p_lines), 0.82, 1.08, 11.70, 0.52, 24, c_black, "#000000", bold=False, max_y=7.12
-            )
+            if has_sol_fig:
+                sol_w = 7.75
+                add_card(s_ext, 0.55, 0.88, sol_w, 6.34, c_blue_bg, c_blue_bdr, 1.75)
+                draw_multiline_rich(
+                    s_ext, "\n".join(p_lines), 0.80, 1.08, sol_w - 0.50, 0.48, 22, c_black, "#000000", bold=False, max_y=7.12
+                )
+                place_figure_in_box(s_ext, sol_fig, 0.55 + sol_w + 0.22, 0.88, 12.23 - sol_w - 0.22, 6.34, c_white, c_bdr)
+            else:
+                add_card(s_ext, 0.55, 0.88, 12.23, 6.34, c_blue_bg, c_blue_bdr, 1.75)
+                draw_multiline_rich(
+                    s_ext, "\n".join(p_lines), 0.82, 1.08, 11.70, 0.52, 24, c_black, "#000000", bold=False, max_y=7.12
+                )
 
     out = io.BytesIO()
     prs.save(out)
