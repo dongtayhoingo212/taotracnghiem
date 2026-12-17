@@ -92,7 +92,6 @@ def render_geometry_code(code_str: str) -> bytes | None:
     if not code_str or not code_str.strip():
         return None
 
-    # Tự động lọc bỏ các dòng import, plt.show(), plt.subplots() nếu AI lỡ viết vào
     cleaned_lines = []
     for ln in code_str.splitlines():
         s = ln.strip()
@@ -151,8 +150,8 @@ def regenerate_geometry_with_gemini(
     solution_text: str = "",
     user_note: str = "",
     model_name: str = "gemini-3.8-flash",
-) -> bytes | None:
-    """Gọi Gemini API viết lại mã matplotlib vẽ hình học riêng cho 1 câu hỏi."""
+) -> dict[str, bytes]:
+    """Gọi Gemini API viết lại mã matplotlib vẽ hình học lũy tiến theo từng ý a, b, c..."""
     client = get_gemini_client()
     if client is None:
         raise RuntimeError("Chưa cấu hình GEMINI_API_KEY trong Streamlit Secrets hoặc biến môi trường.")
@@ -160,7 +159,14 @@ def regenerate_geometry_with_gemini(
     note_part = f"\nYêu cầu chỉnh sửa thêm từ giáo viên: {user_note}" if user_note.strip() else ""
     prompt = f"""
 Bạn là chuyên gia vẽ hình Toán học THCS/THPT bằng Python matplotlib.
-Hãy viết mã Python vẽ hình minh họa chính xác cho bài toán sau trên đối tượng `ax` đã tạo sẵn:
+Hãy viết mã Python vẽ hình minh họa chính xác cho bài toán sau trên đối tượng `ax` đã tạo sẵn.
+Trả về DUY NHẤT một đối tượng JSON hợp lệ có dạng từ điển theo từng ý:
+{{
+  "a": "Mã Python matplotlib vẽ hình CHỈ đến hết ý a...",
+  "b": "Mã Python matplotlib vẽ hình đến hết ý b (GIỮ NGUYÊN tọa độ ý a, vẽ thêm nét/điểm ý b)...",
+  "c": "Mã Python matplotlib vẽ hình đầy đủ đến hết ý c (GIỮ NGUYÊN tọa độ ý a, b, vẽ thêm nét/điểm ý c)..."
+}}
+(Nếu bài toán chỉ có 1 ý duy nhất, chỉ dùng 1 khóa duy nhất là `"all"`).
 
 Đề bài:
 {question_text}
@@ -170,9 +176,10 @@ Lời giải tham khảo:
 {note_part}
 
 Quy tắc bắt buộc:
-1. Chỉ trả về DUY NHẤT mã Python thuần (không bọc trong ```python, không giải thích).
-2. Chỉ sử dụng các biến có sẵn: `ax`, `np`, `math`, `patches`, `Circle`, `Arc`, `Polygon`. KHÔNG viết lệnh `import`, KHÔNG gọi `plt.show()` hay `plt.subplots()`.
-3. Vẽ nét đậm rõ ràng (`linewidth=1.8`), chấm tròn các điểm (`ax.plot(..., 'ko', markersize=4)`), ghi tên điểm rõ không đè lên nét vẽ (`ax.text(..., fontsize=14, fontweight='bold')`), và vẽ ký hiệu góc vuông nếu có.
+1. Chỉ trả về DUY NHẤT JSON hợp lệ (không bọc ```json, không giải thích).
+2. Vẽ LŨY TIẾN: Ý nào chỉ vẽ giả thiết ban đầu và các điểm/đường của ý đó; TUYỆT ĐỐI KHÔNG vẽ trước đường/điểm của ý sau. Các điểm chung giữa các ý phải dùng CÙNG TỌA ĐỘ và CÙNG GIỚI HẠN TRỤC (`ax.set_xlim`, `ax.set_ylim`) để hình không bị nhảy khi chuyển slide.
+3. Trong mỗi đoạn mã Python, chỉ sử dụng các biến có sẵn: `ax`, `np`, `math`, `patches`, `Circle`, `Arc`, `Polygon`, `FancyArrowPatch`. KHÔNG viết `import`, KHÔNG gọi `plt.show()` hay `plt.subplots()`.
+4. Vẽ nét đậm rõ ràng (`linewidth=1.8`), chấm tròn các điểm (`ax.plot(..., 'ko', markersize=4)`), ghi tên điểm rõ không đè lên nét vẽ (`ax.text(..., fontsize=14, fontweight='bold')`), và vẽ ký hiệu góc vuông nếu có.
 """
 
     fallback_models = [model_name]
@@ -188,7 +195,10 @@ Quy tắc bắt buộc:
                 response = client.models.generate_content(
                     model=m_name,
                     contents=[prompt],
-                    config=types.GenerateContentConfig(temperature=0.2),
+                    config=types.GenerateContentConfig(
+                        temperature=0.2,
+                        response_mime_type="application/json",
+                    ),
                 )
                 break
             except Exception as e:
@@ -206,13 +216,21 @@ Quy tắc bắt buộc:
     if response is None:
         raise last_err
 
-    code_str = (response.text or "").strip()
-    code_str = re.sub(r"^```(?:python)?\s*|\s*```$", "", code_str, flags=re.IGNORECASE).strip()
-    return render_geometry_code(code_str)
+    raw_text = (response.text or "").strip()
+    raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
+    parsed = json.loads(raw_text)
+    rendered_map = {}
+    if isinstance(parsed, dict):
+        for k, code_str in parsed.items():
+            if isinstance(code_str, str) and code_str.strip():
+                img_b = render_geometry_code(code_str)
+                if img_b is not None:
+                    rendered_map[str(k).strip().lower()] = img_b
+    return rendered_map
 
 
 def extract_quiz_with_gemini(file_bytes: bytes, mime_type: str, model_name: str = "gemini-3.8-flash") -> list[dict]:
-    """Dùng Gemini API trích xuất đa dạng bài tập (Trắc nghiệm, Đúng/Sai, Điền khuyết, Tự luận) kèm tự cắt/vẽ hình."""
+    """Dùng Gemini API trích xuất đa dạng bài tập kèm tự cắt/vẽ hình lũy tiến theo từng ý."""
     client = get_gemini_client()
     if client is None:
         raise RuntimeError("Chưa cấu hình GEMINI_API_KEY trong Streamlit Secrets hoặc biến môi trường.")
@@ -236,9 +254,13 @@ Yêu cầu cấu trúc JSON cho từng phần tử:
     {"text": "Nội dung mệnh đề b", "is_true": false}
   ],
   "answer": "Đáp án cần điền vào chỗ trống (chỉ dùng cho fill_blank)",
-  "solution": "Lời giải chi tiết từng bước bằng tiếng Việt, mỗi bước xuống dòng bằng \\n.",
+  "solution": "Lời giải chi tiết từng bước bằng tiếng Việt, mỗi bước xuống dòng bằng \\n. Nếu bài có các ý a), b), c) thì bắt đầu mỗi ý trên 1 dòng mới bằng đúng ký hiệu a), b), c).",
   "figure_box": [ymin, xmin, ymax, xmax],
-  "geometry_code": "Mã Python matplotlib vẽ hình học (chỉ dùng biến ax, np, math, patches, Circle, Arc, Polygon có sẵn; KHÔNG import, KHÔNG plt.show()) hoặc null"
+  "geometry_steps": {
+    "a": "Mã Python matplotlib vẽ hình CHỈ đến hết ý a (dùng biến ax, np, math, patches, Circle, Arc, Polygon, FancyArrowPatch; KHÔNG import, KHÔNG plt.show())",
+    "b": "Mã Python matplotlib vẽ hình đến hết ý b (GIỮ NGUYÊN tọa độ các điểm đã vẽ ở ý a, chỉ vẽ thêm nét/điểm của ý b)",
+    "c": "Mã Python matplotlib vẽ hình đầy đủ đến hết ý c (GIỮ NGUYÊN tọa độ ý a, b, vẽ thêm nét/điểm của ý c)"
+  }
 }
 
 Quy tắc bắt buộc:
@@ -249,7 +271,10 @@ Quy tắc bắt buộc:
 5. Với `essay`: trình bày đề bài rõ ràng trong `question`, giải chi tiết từng bước trong `solution`.
 6. Quy tắc `figure_box`: Nếu câu có hình minh họa (hình học, biểu đồ, bảng số liệu, dãy chữ cái minh họa), trả về tọa độ khung bao quanh trọn vẹn hình theo thang 0–1000 `[ymin, xmin, ymax, xmax]`. Nếu không có hình, đặt `null`.
 7. Toàn bộ công thức toán học, tập hợp ($\\{1; 3\\}$), số mũ ($20\\mathrm{cm}^2$) PHẢI đặt trong cặp dấu `$ ... $`. KHÔNG đặt chữ tiếng Việt có dấu bên trong `$ ... $`.
-8. Quy tắc `geometry_code`: Nếu là bài toán hình học (tam giác, đường tròn, tiếp tuyến, tứ giác...) mà đề gốc KHÔNG có sẵn hình vẽ (`figure_box` là `null`), BẮT BUỘC viết mã Python `matplotlib` vào `geometry_code` để vẽ hình minh họa chính xác trên đối tượng `ax` (dùng nét đen/xanh đậm `linewidth=1.8`, vẽ điểm bằng `ax.plot(..., 'ko', markersize=4)`, ghi tên điểm bằng `ax.text(..., fontsize=14, fontweight='bold')`, vẽ ký hiệu góc vuông nếu có). Nếu không phải bài hình học hoặc đã có `figure_box`, đặt `null`.
+8. Quy tắc `geometry_steps`: Nếu là bài toán hình học (tam giác, đường tròn, tiếp tuyến, tứ giác...) mà đề gốc KHÔNG có sẵn hình vẽ (`figure_box` là `null`), BẮT BUỘC viết mã Python `matplotlib` vào `geometry_steps`.
+   - Nếu bài có nhiều ý (`a`, `b`, `c`...), tách riêng từng khóa `"a"`, `"b"`, `"c"` theo nguyên tắc **vẽ lũy tiến** (ý nào chỉ vẽ giả thiết ban đầu và đối tượng của ý đó, TUYỆT ĐỐI KHÔNG vẽ trước đường/điểm của ý sau; các điểm chung giữa các ý phải dùng cùng tọa độ chính xác và cùng `ax.set_xlim`, `ax.set_ylim`).
+   - Nếu bài hình chỉ có 1 ý duy nhất, dùng 1 khóa `"all"`.
+   - Nếu không phải bài hình học hoặc đã có `figure_box`, đặt `null`.
 9. QUY TẮC SƯ PHẠM BẮT BUỘC (CT GDPT 2018): Khi giải các bài toán hình học, TUYỆT ĐỐI KHÔNG ĐƯỢC SỬ DỤNG "Hệ quả của định lí Thales" (vì kiến thức này đã được tinh giản). Nếu cần lập tỉ số các cạnh song song, BẮT BUỘC phải chứng minh thông qua "hai tam giác đồng dạng" (g.g hoặc c.g.c) hoặc chỉ sử dụng "Định lí Thales thuận / đảo".
 """
 
@@ -318,10 +343,21 @@ Quy tắc bắt buộc:
             except Exception:
                 fig_bytes = None
 
+        sol_figures_by_part = {}
         sol_fig_bytes = None
-        geo_code = item.get("geometry_code")
-        if fig_bytes is None and isinstance(geo_code, str) and geo_code.strip():
-            sol_fig_bytes = render_geometry_code(geo_code)
+        geo_steps = item.get("geometry_steps")
+        if fig_bytes is None and isinstance(geo_steps, dict):
+            for k, code_str in geo_steps.items():
+                if isinstance(code_str, str) and code_str.strip():
+                    rendered = render_geometry_code(code_str)
+                    if rendered is not None:
+                        sol_figures_by_part[str(k).strip().lower()] = rendered
+            if sol_figures_by_part:
+                sol_fig_bytes = list(sol_figures_by_part.values())[-1]
+        elif fig_bytes is None and isinstance(item.get("geometry_code"), str) and item["geometry_code"].strip():
+            sol_fig_bytes = render_geometry_code(item["geometry_code"])
+            if sol_fig_bytes is not None:
+                sol_figures_by_part["all"] = sol_fig_bytes
 
         opts = [str(o).strip() for o in (item.get("options") or [])]
         if q_type == "mcq" and len(opts) < 4:
@@ -342,6 +378,7 @@ Quy tắc bắt buộc:
             "solution": str(item.get("solution", "") or "").strip(),
             "figure_bytes": fig_bytes,
             "sol_figure_bytes": sol_fig_bytes,
+            "sol_figures_by_part": sol_figures_by_part,
         })
     return results
 
@@ -351,6 +388,11 @@ def export_questions_json(questions: list[dict]) -> str:
     for q in questions:
         fig_b64 = base64.b64encode(q["figure_bytes"]).decode("utf-8") if q.get("figure_bytes") else None
         sol_fig_b64 = base64.b64encode(q["sol_figure_bytes"]).decode("utf-8") if q.get("sol_figure_bytes") else None
+        sol_parts_b64 = {
+            k: base64.b64encode(v).decode("utf-8")
+            for k, v in (q.get("sol_figures_by_part") or {}).items()
+            if v
+        }
         serializable.append({
             "type": q.get("type", "mcq"),
             "question": q["question"],
@@ -361,6 +403,7 @@ def export_questions_json(questions: list[dict]) -> str:
             "solution": q.get("solution", ""),
             "figure_base64": fig_b64,
             "sol_figure_base64": sol_fig_b64,
+            "sol_figures_by_part_base64": sol_parts_b64,
         })
     return json.dumps(serializable, ensure_ascii=False, indent=2)
 
@@ -376,6 +419,12 @@ def import_questions_json(raw_json: str) -> list[dict]:
             q_type = "mcq"
         fig_bytes = base64.b64decode(item["figure_base64"]) if item.get("figure_base64") else None
         sol_fig_bytes = base64.b64decode(item["sol_figure_base64"]) if item.get("sol_figure_base64") else None
+        sol_parts = {}
+        for k, v in (item.get("sol_figures_by_part_base64") or {}).items():
+            if v:
+                sol_parts[str(k).strip().lower()] = base64.b64decode(v)
+        if not sol_fig_bytes and sol_parts:
+            sol_fig_bytes = list(sol_parts.values())[-1]
         loaded.append({
             "type": q_type,
             "question": str(item.get("question", "")),
@@ -386,6 +435,7 @@ def import_questions_json(raw_json: str) -> list[dict]:
             "solution": str(item.get("solution", "") or ""),
             "figure_bytes": fig_bytes,
             "sol_figure_bytes": sol_fig_bytes,
+            "sol_figures_by_part": sol_parts,
         })
     return loaded
 
@@ -640,6 +690,25 @@ def place_figure_in_box(slide, fig_bytes, left, top, width, height, c_white, c_b
     )
 
 
+def split_solution_by_parts(sol_lines: list[str]) -> list[tuple[str, list[str]]]:
+    """Tách danh sách dòng lời giải thành từng nhóm theo ý a), b), c)..."""
+    groups = []
+    cur_key = "all"
+    cur_lines = []
+    for ln in sol_lines:
+        m = re.match(r"^(?:Ý\s+|Câu\s+)?([a-f])[\)\.:]\s*", ln, flags=re.IGNORECASE)
+        if m:
+            if cur_lines:
+                groups.append((cur_key, cur_lines))
+            cur_key = m.group(1).lower()
+            cur_lines = [ln]
+        else:
+            cur_lines.append(ln)
+    if cur_lines:
+        groups.append((cur_key, cur_lines))
+    return groups
+
+
 def build_pptx(questions: list[dict]) -> bytes:
     prs = Presentation()
     prs.slide_width = Inches(13.333)
@@ -806,9 +875,9 @@ def build_pptx(questions: list[dict]) -> bytes:
             if has_fig:
                 place_figure_in_box(s1, fig_bytes, 0.55 + text_w + 0.22, 0.88, 12.23 - text_w - 0.22, 6.32, c_white, c_bdr)
 
-        # --- SLIDE 2: ĐÁP ÁN & LỜI GIẢI CHI TIẾT (Kèm hình tự vẽ nếu là bài hình học) ---
-        sol_fig = q.get("sol_figure_bytes") or fig_bytes
-        has_sol_fig = sol_fig is not None
+        # --- SLIDE 2+: ĐÁP ÁN & LỜI GIẢI CHI TIẾT (Vẽ hình lũy tiến theo từng ý a, b, c) ---
+        sol_figs_map = q.get("sol_figures_by_part") or {}
+        default_sol_fig = q.get("sol_figure_bytes") or fig_bytes
 
         s2 = prs.slides.add_slide(blank)
         s2.background.fill.solid()
@@ -902,30 +971,46 @@ def build_pptx(questions: list[dict]) -> bytes:
         else:
             sol_top = recap_end + 0.16
 
-        # Chia trang tự động cho lời giải
+        # Chia trang lời giải theo từng ý (nếu có nhiều hình lũy tiến) hoặc chia trang thông thường
         sol_lines = [ln.strip() for ln in q.get("solution", "").splitlines() if ln.strip()]
         sol_h = max(1.6, 7.22 - sol_top)
-        line_h_1 = 0.46 if has_sol_fig else 0.50
+        has_any_sol_fig = bool(sol_figs_map) or (default_sol_fig is not None)
+        line_h_1 = 0.46 if has_any_sol_fig else 0.50
         max_lines_page1 = max(2, int((sol_h - 0.65) / line_h_1))
         max_lines_next = 11
 
-        pages = []
-        if sol_lines:
-            pages.append(sol_lines[:max_lines_page1])
-            rem = sol_lines[max_lines_page1:]
-            while rem:
-                pages.append(rem[:max_lines_next])
-                rem = rem[max_lines_next:]
+        slide_specs = []  # list of (part_key, lines, fig_bytes)
+        if len(sol_figs_map) > 1 and sol_lines:
+            part_groups = split_solution_by_parts(sol_lines)
+            for idx_g, (p_key, g_lines) in enumerate(part_groups):
+                p_fig = sol_figs_map.get(p_key) or default_sol_fig
+                limit = max_lines_page1 if idx_g == 0 else max_lines_next
+                slide_specs.append((p_key, g_lines[:limit], p_fig))
+                rem = g_lines[limit:]
+                while rem:
+                    slide_specs.append((p_key, rem[:max_lines_next], p_fig))
+                    rem = rem[max_lines_next:]
         else:
-            pages.append([])
+            if sol_lines:
+                slide_specs.append(("all", sol_lines[:max_lines_page1], default_sol_fig))
+                rem = sol_lines[max_lines_page1:]
+                while rem:
+                    slide_specs.append(("all", rem[:max_lines_next], default_sol_fig))
+                    rem = rem[max_lines_next:]
+            else:
+                slide_specs.append(("all", [], default_sol_fig))
 
-        first_sol_text = "\n".join(pages[0])
-        if has_sol_fig:
+        total_pages = len(slide_specs)
+        first_key, first_lines, first_fig = slide_specs[0]
+        first_sol_text = "\n".join(first_lines)
+        part_tag = f" — Ý {first_key.upper()}" if first_key != "all" else ""
+
+        if first_fig is not None:
             sol_w = 7.75
             add_card(s2, 0.55, sol_top, sol_w, sol_h, c_blue_bg, c_blue_bdr, 1.75)
-            lbl = s2.shapes.add_textbox(Inches(0.8), Inches(sol_top + 0.12), Inches(5.0), Inches(0.38))
+            lbl = s2.shapes.add_textbox(Inches(0.8), Inches(sol_top + 0.12), Inches(6.2), Inches(0.38))
             lr = lbl.text_frame.paragraphs[0].add_run()
-            lr.text = "HƯỚNG DẪN GIẢI:" if len(pages) == 1 else f"HƯỚNG DẪN GIẢI (Trang 1/{len(pages)}):"
+            lr.text = f"HƯỚNG DẪN GIẢI{part_tag}:" if total_pages == 1 else f"HƯỚNG DẪN GIẢI{part_tag} (Trang 1/{total_pages}):"
             lr.font.name = "Calibri"
             lr.font.size = Pt(20)
             lr.font.bold = True
@@ -933,12 +1018,12 @@ def build_pptx(questions: list[dict]) -> bytes:
             draw_multiline_rich(
                 s2, first_sol_text, 0.80, sol_top + 0.54, sol_w - 0.50, line_h_1, 22, c_black, "#000000", bold=False, max_y=7.12
             )
-            place_figure_in_box(s2, sol_fig, 0.55 + sol_w + 0.22, sol_top, 12.23 - sol_w - 0.22, sol_h, c_white, c_bdr)
+            place_figure_in_box(s2, first_fig, 0.55 + sol_w + 0.22, sol_top, 12.23 - sol_w - 0.22, sol_h, c_white, c_bdr)
         else:
             add_card(s2, 0.55, sol_top, 12.23, sol_h, c_blue_bg, c_blue_bdr, 1.75)
-            lbl = s2.shapes.add_textbox(Inches(0.82), Inches(sol_top + 0.14), Inches(5.5), Inches(0.40))
+            lbl = s2.shapes.add_textbox(Inches(0.82), Inches(sol_top + 0.14), Inches(6.5), Inches(0.40))
             lr = lbl.text_frame.paragraphs[0].add_run()
-            lr.text = "HƯỚNG DẪN GIẢI:" if len(pages) == 1 else f"HƯỚNG DẪN GIẢI (Trang 1/{len(pages)}):"
+            lr.text = f"HƯỚNG DẪN GIẢI{part_tag}:" if total_pages == 1 else f"HƯỚNG DẪN GIẢI{part_tag} (Trang 1/{total_pages}):"
             lr.font.name = "Calibri"
             lr.font.size = Pt(21)
             lr.font.bold = True
@@ -947,31 +1032,32 @@ def build_pptx(questions: list[dict]) -> bytes:
                 s2, first_sol_text, 0.82, sol_top + 0.58, 11.70, line_h_1, 24, c_black, "#000000", bold=False, max_y=7.12
             )
 
-        # Tạo thêm slide tiếp theo nếu lời giải nhiều hơn 1 trang
-        for p_idx, p_lines in enumerate(pages[1:], start=2):
+        # Tạo thêm slide tiếp theo cho từng ý / từng trang
+        for p_idx, (p_key, p_lines, p_fig) in enumerate(slide_specs[1:], start=2):
             s_ext = prs.slides.add_slide(blank)
             s_ext.background.fill.solid()
             s_ext.background.fill.fore_color.rgb = c_bg
 
+            p_tag = f" — Ý {p_key.upper()}" if p_key != "all" else ""
             hdr_e = add_card(s_ext, 0.5, 0.2, 12.333, 0.52, c_green_hdr, c_green_hdr, 0)
             hdr_e.adjustments[0] = 0.2
             htfe = hdr_e.text_frame
             htfe.margin_left = Inches(0.25)
             htfe.vertical_anchor = MSO_ANCHOR.MIDDLE
             hre = htfe.paragraphs[0].add_run()
-            hre.text = f"HƯỚNG DẪN GIẢI — CÂU {i} (TIẾP THEO — TRANG {p_idx}/{len(pages)})"
+            hre.text = f"HƯỚNG DẪN GIẢI — CÂU {i}{p_tag} (TRANG {p_idx}/{total_pages})"
             hre.font.name = "Calibri"
             hre.font.size = Pt(18)
             hre.font.bold = True
             hre.font.color.rgb = c_white
 
-            if has_sol_fig:
+            if p_fig is not None:
                 sol_w = 7.75
                 add_card(s_ext, 0.55, 0.88, sol_w, 6.34, c_blue_bg, c_blue_bdr, 1.75)
                 draw_multiline_rich(
                     s_ext, "\n".join(p_lines), 0.80, 1.08, sol_w - 0.50, 0.48, 22, c_black, "#000000", bold=False, max_y=7.12
                 )
-                place_figure_in_box(s_ext, sol_fig, 0.55 + sol_w + 0.22, 0.88, 12.23 - sol_w - 0.22, 6.34, c_white, c_bdr)
+                place_figure_in_box(s_ext, p_fig, 0.55 + sol_w + 0.22, 0.88, 12.23 - sol_w - 0.22, 6.34, c_white, c_bdr)
             else:
                 add_card(s_ext, 0.55, 0.88, 12.23, 6.34, c_blue_bg, c_blue_bdr, 1.75)
                 draw_multiline_rich(
@@ -1109,20 +1195,36 @@ def build_docx(questions: list[dict], include_solutions: bool = True, exam_title
             else:
                 add_run_tnr(p_s, "(Tự luận)", bold=True)
 
-            if q.get("sol_figure_bytes"):
-                p_simg = doc.add_paragraph()
-                p_simg.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                p_simg.paragraph_format.space_before = DocxPt(2)
-                p_simg.paragraph_format.space_after = DocxPt(4)
-                p_simg.add_run().add_picture(io.BytesIO(q["sol_figure_bytes"]), width=DocxInches(3.0))
-
+            sol_parts = q.get("sol_figures_by_part") or {}
             sol_text = normalize_plain_text_and_math(q.get("solution", ""))
-            for ln in sol_text.splitlines():
-                if ln.strip():
+            sol_lines = [ln.strip() for ln in sol_text.splitlines() if ln.strip()]
+
+            if len(sol_parts) > 1 and sol_lines:
+                for p_key, g_lines in split_solution_by_parts(sol_lines):
+                    p_fig = sol_parts.get(p_key)
+                    if p_fig:
+                        p_simg = doc.add_paragraph()
+                        p_simg.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                        p_simg.paragraph_format.space_before = DocxPt(2)
+                        p_simg.paragraph_format.space_after = DocxPt(4)
+                        p_simg.add_run().add_picture(io.BytesIO(p_fig), width=DocxInches(2.8))
+                    for ln in g_lines:
+                        p_ln = doc.add_paragraph()
+                        p_ln.paragraph_format.left_indent = DocxCm(0.5)
+                        p_ln.paragraph_format.space_after = DocxPt(2)
+                        add_run_tnr(p_ln, ln)
+            else:
+                if q.get("sol_figure_bytes"):
+                    p_simg = doc.add_paragraph()
+                    p_simg.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    p_simg.paragraph_format.space_before = DocxPt(2)
+                    p_simg.paragraph_format.space_after = DocxPt(4)
+                    p_simg.add_run().add_picture(io.BytesIO(q["sol_figure_bytes"]), width=DocxInches(3.0))
+                for ln in sol_lines:
                     p_ln = doc.add_paragraph()
                     p_ln.paragraph_format.left_indent = DocxCm(0.5)
                     p_ln.paragraph_format.space_after = DocxPt(2)
-                    add_run_tnr(p_ln, ln.strip())
+                    add_run_tnr(p_ln, ln)
 
     out = io.BytesIO()
     doc.save(out)
@@ -1143,13 +1245,14 @@ if "questions" not in st.session_state:
             "solution": "Áp dụng hằng đẳng thức $A^2 - B^2 = (A - B)(A + B)$:\n$4x^2 - 1 = (2x)^2 - 1^2 = (2x - 1)(2x + 1)$.\nVậy đáp án đúng là A.",
             "figure_bytes": None,
             "sol_figure_bytes": None,
+            "sol_figures_by_part": {},
         }
     ]
 
 # --- THANH BÊN (SIDEBAR): NHẬP / XUẤT BỘ ĐỀ JSON ---
 with st.sidebar:
     st.header("Lưu & Tái sử dụng Bộ đề (JSON)")
-    st.caption("Lưu trọn vẹn cả 4 dạng bài, công thức, ảnh cắt gốc và hình vẽ lời giải.")
+    st.caption("Lưu trọn vẹn cả 4 dạng bài, công thức, ảnh cắt gốc và bộ hình vẽ lũy tiến.")
 
     json_str = export_questions_json(st.session_state.questions)
     st.download_button(
@@ -1182,7 +1285,7 @@ with st.sidebar:
 
 # --- GIAO DIỆN CHÍNH ---
 st.title("Trình tạo Slide (.pptx) & Đề Word (.docx) Bài Tập Toán")
-st.caption("Hỗ trợ: Trắc nghiệm • Đúng/Sai • Điền vào chỗ trống (...) • Tự luận | Tự động đọc Ảnh/PDF, dán Clipboard & vẽ hình giải")
+st.caption("Hỗ trợ: Trắc nghiệm • Đúng/Sai • Điền vào chỗ trống (...) • Tự luận | Vẽ hình lũy tiến theo từng ý a, b, c")
 
 tab_ai, tab_manual, tab_crop = st.tabs([
     "1. Đọc đề từ Ảnh / PDF (Gemini AI)",
@@ -1225,7 +1328,7 @@ with tab_ai:
         ocr_mode = st.radio("Khi bóc tách xong:", ["Thay thế danh sách hiện tại", "Nối thêm vào cuối"], horizontal=True)
 
     if img_bytes_to_process is not None and st.button("Bóc tách toàn bộ bài tập & hình vẽ bằng AI", type="primary"):
-        with st.spinner("Đang nhận diện dạng bài, chuyển công thức LaTeX, vẽ hình học và giải chi tiết..."):
+        with st.spinner("Đang nhận diện dạng bài, chuyển công thức LaTeX, vẽ hình lũy tiến theo từng ý và giải chi tiết..."):
             try:
                 extracted = extract_quiz_with_gemini(img_bytes_to_process, mime_to_process, model_name=model_choice)
                 if ocr_mode == "Thay thế danh sách hiện tại":
@@ -1284,6 +1387,7 @@ with tab_manual:
             "solution": sol.strip(),
             "figure_bytes": None,
             "sol_figure_bytes": None,
+            "sol_figures_by_part": {},
         })
         st.rerun()
 
@@ -1314,14 +1418,17 @@ with tab_crop:
 
 st.divider()
 st.subheader(f"Danh sách bài tập ({len(st.session_state.questions)} câu — tối thiểu {len(st.session_state.questions) * 2} slide)")
-st.caption("Bấm vào từng câu hỏi bên dưới để sửa nhanh đề bài, đáp án, lời giải, vẽ lại hình học hoặc dùng nút ⬆️ / ⬇️ để đổi thứ tự.")
+st.caption("Bấm vào từng câu hỏi bên dưới để sửa nhanh đề bài, đáp án, lời giải, vẽ lại hình lũy tiến hoặc dùng nút ⬆️ / ⬇️ để đổi thứ tự.")
 
 for idx_q, item in enumerate(st.session_state.questions):
     q_t = item.get("type", "mcq")
+    sol_parts_map = item.get("sol_figures_by_part") or {}
     badge_fig = ""
     if item.get("figure_bytes"):
         badge_fig += " • 🖼 Có hình đề"
-    if item.get("sol_figure_bytes"):
+    if len(sol_parts_map) > 1:
+        badge_fig += f" • 📐 {len(sol_parts_map)} hình theo ý"
+    elif item.get("sol_figure_bytes"):
         badge_fig += " • 📐 Có hình giải"
 
     if q_t == "mcq":
@@ -1427,7 +1534,7 @@ for idx_q, item in enumerate(st.session_state.questions):
                     )
 
                 new_sol = st.text_area(
-                    "Lời giải chi tiết (mỗi bước một dòng):",
+                    "Lời giải chi tiết (mỗi bước một dòng, tách ý bằng a), b), c)...):",
                     value=item.get("solution", ""),
                     height=110,
                     key=f"ed_sol_{idx_q}",
@@ -1456,7 +1563,22 @@ for idx_q, item in enumerate(st.session_state.questions):
                     mime="image/png",
                     key=f"dl_fig_{idx_q}",
                 )
-            if item.get("sol_figure_bytes"):
+
+            if len(sol_parts_map) > 1:
+                st.markdown("**Bộ hình học vẽ lũy tiến theo từng ý:**")
+                cols_p = st.columns(len(sol_parts_map))
+                for c_idx, (p_k, p_bytes) in enumerate(sol_parts_map.items()):
+                    with cols_p[c_idx]:
+                        st.image(p_bytes, caption=f"Hình đến ý {p_k.upper()}", use_container_width=True)
+                        st.download_button(
+                            label=f"⬇️ Tải hình ý {p_k.upper()} (.png)",
+                            data=p_bytes,
+                            file_name=f"hinh_giai_cau_{idx_q + 1}_y_{p_k}.png",
+                            mime="image/png",
+                            key=f"dl_sfig_{idx_q}_{p_k}",
+                            use_container_width=True,
+                        )
+            elif item.get("sol_figure_bytes"):
                 st.image(item["sol_figure_bytes"], caption="Hình học tự vẽ cho phần Hướng dẫn giải", width=300)
                 st.download_button(
                     label=f"⬇️ Tải ảnh hình học Câu {idx_q + 1} (.png)",
@@ -1471,24 +1593,25 @@ for idx_q, item in enumerate(st.session_state.questions):
             with col_g1:
                 geo_note = st.text_input(
                     "Ghi chú chỉnh sửa hình học (tùy chọn):",
-                    placeholder="VD: Đẩy tên điểm A lên trên, vẽ thêm tiếp tuyến MB...",
+                    placeholder="VD: Đẩy tên điểm A lên trên, vẽ thêm tiếp tuyến MB ở ý b...",
                     key=f"geo_note_{idx_q}",
                 )
             with col_g2:
                 st.write("")
                 st.write("")
-                if st.button("📐 Vẽ / Vẽ lại hình giải bằng AI", key=f"regen_geo_{idx_q}", use_container_width=True):
-                    with st.spinner("Đang yêu cầu AI vẽ lại hình học..."):
+                if st.button("📐 Vẽ / Vẽ lại hình giải theo từng ý", key=f"regen_geo_{idx_q}", use_container_width=True):
+                    with st.spinner("Đang yêu cầu AI vẽ lại hình học lũy tiến theo từng ý..."):
                         try:
-                            new_fig = regenerate_geometry_with_gemini(
+                            new_figs_map = regenerate_geometry_with_gemini(
                                 item.get("question", ""),
                                 item.get("solution", ""),
                                 user_note=geo_note,
                                 model_name=model_choice,
                             )
-                            if new_fig is not None:
-                                st.session_state.questions[idx_q]["sol_figure_bytes"] = new_fig
-                                st.success("Đã cập nhật hình vẽ mới!")
+                            if new_figs_map:
+                                st.session_state.questions[idx_q]["sol_figures_by_part"] = new_figs_map
+                                st.session_state.questions[idx_q]["sol_figure_bytes"] = list(new_figs_map.values())[-1]
+                                st.success(f"Đã cập nhật {len(new_figs_map)} hình vẽ theo từng ý!")
                                 st.rerun()
                             else:
                                 st.warning("AI sinh mã vẽ hình bị lỗi cú pháp, hãy bấm thử lại hoặc ghi chú rõ hơn.")
@@ -1501,8 +1624,9 @@ for idx_q, item in enumerate(st.session_state.questions):
                     st.session_state.questions[idx_q]["figure_bytes"] = None
                     st.rerun()
             with col_act2:
-                if item.get("sol_figure_bytes") and st.button("Gỡ hình giải", key=f"rm_sfig_{idx_q}"):
+                if (item.get("sol_figure_bytes") or sol_parts_map) and st.button("Gỡ hình giải", key=f"rm_sfig_{idx_q}"):
                     st.session_state.questions[idx_q]["sol_figure_bytes"] = None
+                    st.session_state.questions[idx_q]["sol_figures_by_part"] = {}
                     st.rerun()
             with col_act3:
                 if st.button("Xóa câu hỏi này", key=f"del_{idx_q}"):
