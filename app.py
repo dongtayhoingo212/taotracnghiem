@@ -130,6 +130,71 @@ def render_geometry_code(code_str: str) -> bytes | None:
         return None
 
 
+def regenerate_geometry_with_gemini(
+    question_text: str,
+    solution_text: str = "",
+    user_note: str = "",
+    model_name: str = "gemini-3.8-flash",
+) -> bytes | None:
+    """Gọi Gemini API viết lại mã matplotlib vẽ hình học riêng cho 1 câu hỏi."""
+    client = get_gemini_client()
+    if client is None:
+        raise RuntimeError("Chưa cấu hình GEMINI_API_KEY trong Streamlit Secrets hoặc biến môi trường.")
+
+    note_part = f"\nYêu cầu chỉnh sửa thêm từ giáo viên: {user_note}" if user_note.strip() else ""
+    prompt = f"""
+Bạn là chuyên gia vẽ hình Toán học THCS/THPT bằng Python matplotlib.
+Hãy viết mã Python vẽ hình minh họa chính xác cho bài toán sau trên đối tượng `ax` đã tạo sẵn:
+
+Đề bài:
+{question_text}
+
+Lời giải tham khảo:
+{solution_text}
+{note_part}
+
+Quy tắc bắt buộc:
+1. Chỉ trả về DUY NHẤT mã Python thuần (không bọc trong ```python, không giải thích).
+2. Chỉ sử dụng các biến có sẵn: `ax`, `np`, `math`, `patches`. KHÔNG viết lệnh `import`, KHÔNG gọi `plt.show()` hay `plt.subplots()`.
+3. Vẽ nét đậm rõ ràng (`linewidth=1.8`), chấm tròn các điểm (`ax.plot(..., 'ko', markersize=4)`), ghi tên điểm rõ không đè lên nét vẽ (`ax.text(..., fontsize=14, fontweight='bold')`), và vẽ ký hiệu góc vuông nếu có.
+"""
+
+    fallback_models = [model_name]
+    for m in ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-3.5-flash-lite"]:
+        if m not in fallback_models:
+            fallback_models.append(m)
+
+    response = None
+    last_err = None
+    for m_name in fallback_models:
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=m_name,
+                    contents=[prompt],
+                    config=types.GenerateContentConfig(temperature=0.2),
+                )
+                break
+            except Exception as e:
+                last_err = e
+                err_str = str(e)
+                if "404" in err_str or "NOT_FOUND" in err_str:
+                    break
+                elif "503" in err_str or "429" in err_str or "UNAVAILABLE" in err_str:
+                    time.sleep(2 * (attempt + 1))
+                else:
+                    raise
+        if response is not None:
+            break
+
+    if response is None:
+        raise last_err
+
+    code_str = (response.text or "").strip()
+    code_str = re.sub(r"^```(?:python)?\s*|\s*```$", "", code_str, flags=re.IGNORECASE).strip()
+    return render_geometry_code(code_str)
+
+
 def extract_quiz_with_gemini(file_bytes: bytes, mime_type: str, model_name: str = "gemini-3.8-flash") -> list[dict]:
     """Dùng Gemini API trích xuất đa dạng bài tập (Trắc nghiệm, Đúng/Sai, Điền khuyết, Tự luận) kèm tự cắt/vẽ hình."""
     client = get_gemini_client()
@@ -1233,7 +1298,7 @@ with tab_crop:
 
 st.divider()
 st.subheader(f"Danh sách bài tập ({len(st.session_state.questions)} câu — tối thiểu {len(st.session_state.questions) * 2} slide)")
-st.caption("Bấm vào từng câu hỏi bên dưới để sửa nhanh đề bài, đáp án, lời giải hoặc dùng nút ⬆️ / ⬇️ để đổi thứ tự.")
+st.caption("Bấm vào từng câu hỏi bên dưới để sửa nhanh đề bài, đáp án, lời giải, vẽ lại hình học hoặc dùng nút ⬆️ / ⬇️ để đổi thứ tự.")
 
 for idx_q, item in enumerate(st.session_state.questions):
     q_t = item.get("type", "mcq")
@@ -1368,8 +1433,51 @@ for idx_q, item in enumerate(st.session_state.questions):
 
             if item.get("figure_bytes"):
                 st.image(item["figure_bytes"], caption="Hình gốc của đề bài", width=300)
+                st.download_button(
+                    label=f"⬇️ Tải ảnh đề Câu {idx_q + 1} (.png)",
+                    data=item["figure_bytes"],
+                    file_name=f"hinh_de_cau_{idx_q + 1}.png",
+                    mime="image/png",
+                    key=f"dl_fig_{idx_q}",
+                )
             if item.get("sol_figure_bytes"):
                 st.image(item["sol_figure_bytes"], caption="Hình học tự vẽ cho phần Hướng dẫn giải", width=300)
+                st.download_button(
+                    label=f"⬇️ Tải ảnh hình học Câu {idx_q + 1} (.png)",
+                    data=item["sol_figure_bytes"],
+                    file_name=f"hinh_giai_cau_{idx_q + 1}.png",
+                    mime="image/png",
+                    key=f"dl_sfig_{idx_q}",
+                )
+
+            st.markdown("---")
+            col_g1, col_g2 = st.columns([4, 2])
+            with col_g1:
+                geo_note = st.text_input(
+                    "Ghi chú chỉnh sửa hình học (tùy chọn):",
+                    placeholder="VD: Đẩy tên điểm A lên trên, vẽ thêm tiếp tuyến MB...",
+                    key=f"geo_note_{idx_q}",
+                )
+            with col_g2:
+                st.write("")
+                st.write("")
+                if st.button("📐 Vẽ / Vẽ lại hình giải bằng AI", key=f"regen_geo_{idx_q}", use_container_width=True):
+                    with st.spinner("Đang yêu cầu AI vẽ lại hình học..."):
+                        try:
+                            new_fig = regenerate_geometry_with_gemini(
+                                item.get("question", ""),
+                                item.get("solution", ""),
+                                user_note=geo_note,
+                                model_name=model_choice,
+                            )
+                            if new_fig is not None:
+                                st.session_state.questions[idx_q]["sol_figure_bytes"] = new_fig
+                                st.success("Đã cập nhật hình vẽ mới!")
+                                st.rerun()
+                            else:
+                                st.warning("AI sinh mã vẽ hình bị lỗi cú pháp, hãy bấm thử lại hoặc ghi chú rõ hơn.")
+                        except Exception as exc:
+                            st.error(f"Lỗi khi vẽ hình: {exc}")
 
             col_act1, col_act2, col_act3 = st.columns([2, 2, 2])
             with col_act1:
