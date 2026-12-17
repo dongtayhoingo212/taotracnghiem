@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import math
 import os
 import re
 import time
@@ -10,6 +11,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib import patches
 import streamlit as st
 from streamlit_paste_button import paste_image_button
 from google import genai
@@ -85,8 +87,51 @@ def crop_and_clean_image(
     return buf.getvalue()
 
 
+def render_geometry_code(code_str: str) -> bytes | None:
+    """Chạy mã matplotlib do AI sinh ra để tạo ảnh hình học PNG 300 DPI sắc nét."""
+    if not code_str or not code_str.strip():
+        return None
+    fig, ax = plt.subplots(figsize=(5.5, 5.5), dpi=300)
+    fig.patch.set_alpha(0.0)
+    ax.set_aspect("equal")
+    ax.axis("off")
+    safe_globals = {
+        "__builtins__": {
+            "range": range,
+            "len": len,
+            "min": min,
+            "max": max,
+            "abs": abs,
+            "float": float,
+            "int": int,
+            "round": round,
+            "zip": zip,
+            "enumerate": enumerate,
+            "sum": sum,
+            "sorted": sorted,
+        },
+        "np": np,
+        "math": math,
+        "plt": plt,
+        "patches": patches,
+    }
+    safe_locals = {"fig": fig, "ax": ax}
+    try:
+        exec(code_str, safe_globals, safe_locals)
+        ax.set_aspect("equal")
+        ax.axis("off")
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=300, bbox_inches="tight", pad_inches=0.15, transparent=True)
+        plt.close(fig)
+        buf.seek(0)
+        return buf.getvalue()
+    except Exception:
+        plt.close(fig)
+        return None
+
+
 def extract_quiz_with_gemini(file_bytes: bytes, mime_type: str, model_name: str = "gemini-3.8-flash") -> list[dict]:
-    """Dùng Gemini API trích xuất đa dạng bài tập (Trắc nghiệm, Đúng/Sai, Điền khuyết, Tự luận) kèm tự cắt hình."""
+    """Dùng Gemini API trích xuất đa dạng bài tập (Trắc nghiệm, Đúng/Sai, Điền khuyết, Tự luận) kèm tự cắt/vẽ hình."""
     client = get_gemini_client()
     if client is None:
         raise RuntimeError("Chưa cấu hình GEMINI_API_KEY trong Streamlit Secrets hoặc biến môi trường.")
@@ -111,7 +156,8 @@ Yêu cầu cấu trúc JSON cho từng phần tử:
   ],
   "answer": "Đáp án cần điền vào chỗ trống (chỉ dùng cho fill_blank)",
   "solution": "Lời giải chi tiết từng bước bằng tiếng Việt, mỗi bước xuống dòng bằng \\n.",
-  "figure_box": [ymin, xmin, ymax, xmax]
+  "figure_box": [ymin, xmin, ymax, xmax],
+  "geometry_code": "Mã Python matplotlib vẽ hình học (chỉ dùng biến ax, np, math, patches có sẵn; KHÔNG import, KHÔNG plt.show()) hoặc null"
 }
 
 Quy tắc bắt buộc:
@@ -122,6 +168,8 @@ Quy tắc bắt buộc:
 5. Với `essay`: trình bày đề bài rõ ràng trong `question`, giải chi tiết từng bước trong `solution`.
 6. Quy tắc `figure_box`: Nếu câu có hình minh họa (hình học, biểu đồ, bảng số liệu, dãy chữ cái minh họa), trả về tọa độ khung bao quanh trọn vẹn hình theo thang 0–1000 `[ymin, xmin, ymax, xmax]`. Nếu không có hình, đặt `null`.
 7. Toàn bộ công thức toán học, tập hợp ($\\{1; 3\\}$), số mũ ($20\\mathrm{cm}^2$) PHẢI đặt trong cặp dấu `$ ... $`. KHÔNG đặt chữ tiếng Việt có dấu bên trong `$ ... $`.
+8. Quy tắc `geometry_code`: Nếu là bài toán hình học (tam giác, đường tròn, tiếp tuyến, tứ giác...) mà đề gốc KHÔNG có sẵn hình vẽ (`figure_box` là `null`), BẮT BUỘC viết mã Python `matplotlib` vào `geometry_code` để vẽ hình minh họa chính xác trên đối tượng `ax` (dùng nét đen/xanh đậm `linewidth=1.8`, vẽ điểm bằng `ax.plot(..., 'ko', markersize=4)`, ghi tên điểm bằng `ax.text(..., fontsize=14, fontweight='bold')`, vẽ ký hiệu góc vuông nếu có). Nếu không phải bài hình học hoặc đã có `figure_box`, đặt `null`.
+9. QUY TẮC SƯ PHẠM BẮT BUỘC (CT GDPT 2018): Khi giải các bài toán hình học, TUYỆT ĐỐI KHÔNG ĐƯỢC SỬ DỤNG "Hệ quả của định lí Thales" (vì kiến thức này đã được tinh giản). Nếu cần lập tỉ số các cạnh song song, BẮT BUỘC phải chứng minh thông qua "hai tam giác đồng dạng" (g.g hoặc c.g.c) hoặc chỉ sử dụng "Định lí Thales thuận / đảo".
 """
 
     fallback_models = [model_name]
@@ -189,6 +237,11 @@ Quy tắc bắt buộc:
             except Exception:
                 fig_bytes = None
 
+        sol_fig_bytes = None
+        geo_code = item.get("geometry_code")
+        if fig_bytes is None and isinstance(geo_code, str) and geo_code.strip():
+            sol_fig_bytes = render_geometry_code(geo_code)
+
         opts = [str(o).strip() for o in (item.get("options") or [])]
         if q_type == "mcq" and len(opts) < 4:
             opts += [""] * (4 - len(opts))
@@ -207,6 +260,7 @@ Quy tắc bắt buộc:
             "answer": str(item.get("answer", "") or "").strip(),
             "solution": str(item.get("solution", "") or "").strip(),
             "figure_bytes": fig_bytes,
+            "sol_figure_bytes": sol_fig_bytes,
         })
     return results
 
@@ -215,6 +269,7 @@ def export_questions_json(questions: list[dict]) -> str:
     serializable = []
     for q in questions:
         fig_b64 = base64.b64encode(q["figure_bytes"]).decode("utf-8") if q.get("figure_bytes") else None
+        sol_fig_b64 = base64.b64encode(q["sol_figure_bytes"]).decode("utf-8") if q.get("sol_figure_bytes") else None
         serializable.append({
             "type": q.get("type", "mcq"),
             "question": q["question"],
@@ -224,6 +279,7 @@ def export_questions_json(questions: list[dict]) -> str:
             "answer": q.get("answer", ""),
             "solution": q.get("solution", ""),
             "figure_base64": fig_b64,
+            "sol_figure_base64": sol_fig_b64,
         })
     return json.dumps(serializable, ensure_ascii=False, indent=2)
 
@@ -238,6 +294,7 @@ def import_questions_json(raw_json: str) -> list[dict]:
         if q_type not in TYPE_LABELS:
             q_type = "mcq"
         fig_bytes = base64.b64decode(item["figure_base64"]) if item.get("figure_base64") else None
+        sol_fig_bytes = base64.b64decode(item["sol_figure_base64"]) if item.get("sol_figure_base64") else None
         loaded.append({
             "type": q_type,
             "question": str(item.get("question", "")),
@@ -247,6 +304,7 @@ def import_questions_json(raw_json: str) -> list[dict]:
             "answer": str(item.get("answer", "") or ""),
             "solution": str(item.get("solution", "") or ""),
             "figure_bytes": fig_bytes,
+            "sol_figure_bytes": sol_fig_bytes,
         })
     return loaded
 
@@ -667,7 +725,10 @@ def build_pptx(questions: list[dict]) -> bytes:
             if has_fig:
                 place_figure_in_box(s1, fig_bytes, 0.55 + text_w + 0.22, 0.88, 12.23 - text_w - 0.22, 6.32, c_white, c_bdr)
 
-        # --- SLIDE 2: ĐÁP ÁN & LỜI GIẢI CHI TIẾT (Tự tách nhiều trang nếu dài) ---
+        # --- SLIDE 2: ĐÁP ÁN & LỜI GIẢI CHI TIẾT (Kèm hình tự vẽ nếu là bài hình học) ---
+        sol_fig = q.get("sol_figure_bytes") or fig_bytes
+        has_sol_fig = sol_fig is not None
+
         s2 = prs.slides.add_slide(blank)
         s2.background.fill.solid()
         s2.background.fill.fore_color.rgb = c_bg
@@ -763,7 +824,7 @@ def build_pptx(questions: list[dict]) -> bytes:
         # Chia trang tự động cho lời giải
         sol_lines = [ln.strip() for ln in q.get("solution", "").splitlines() if ln.strip()]
         sol_h = max(1.6, 7.22 - sol_top)
-        line_h_1 = 0.46 if has_fig else 0.50
+        line_h_1 = 0.46 if has_sol_fig else 0.50
         max_lines_page1 = max(2, int((sol_h - 0.65) / line_h_1))
         max_lines_next = 11
 
@@ -778,7 +839,7 @@ def build_pptx(questions: list[dict]) -> bytes:
             pages.append([])
 
         first_sol_text = "\n".join(pages[0])
-        if has_fig:
+        if has_sol_fig:
             sol_w = 7.75
             add_card(s2, 0.55, sol_top, sol_w, sol_h, c_blue_bg, c_blue_bdr, 1.75)
             lbl = s2.shapes.add_textbox(Inches(0.8), Inches(sol_top + 0.12), Inches(5.0), Inches(0.38))
@@ -789,9 +850,9 @@ def build_pptx(questions: list[dict]) -> bytes:
             lr.font.bold = True
             lr.font.color.rgb = c_black
             draw_multiline_rich(
-                s2, first_sol_text, 0.80, sol_top + 0.54, sol_w - 0.50, line_h_1, 23, c_black, "#000000", bold=False, max_y=7.12
+                s2, first_sol_text, 0.80, sol_top + 0.54, sol_w - 0.50, line_h_1, 22, c_black, "#000000", bold=False, max_y=7.12
             )
-            place_figure_in_box(s2, fig_bytes, 0.55 + sol_w + 0.22, sol_top, 12.23 - sol_w - 0.22, sol_h, c_white, c_bdr)
+            place_figure_in_box(s2, sol_fig, 0.55 + sol_w + 0.22, sol_top, 12.23 - sol_w - 0.22, sol_h, c_white, c_bdr)
         else:
             add_card(s2, 0.55, sol_top, 12.23, sol_h, c_blue_bg, c_blue_bdr, 1.75)
             lbl = s2.shapes.add_textbox(Inches(0.82), Inches(sol_top + 0.14), Inches(5.5), Inches(0.40))
@@ -823,10 +884,18 @@ def build_pptx(questions: list[dict]) -> bytes:
             hre.font.bold = True
             hre.font.color.rgb = c_white
 
-            add_card(s_ext, 0.55, 0.88, 12.23, 6.34, c_blue_bg, c_blue_bdr, 1.75)
-            draw_multiline_rich(
-                s_ext, "\n".join(p_lines), 0.82, 1.08, 11.70, 0.52, 24, c_black, "#000000", bold=False, max_y=7.12
-            )
+            if has_sol_fig:
+                sol_w = 7.75
+                add_card(s_ext, 0.55, 0.88, sol_w, 6.34, c_blue_bg, c_blue_bdr, 1.75)
+                draw_multiline_rich(
+                    s_ext, "\n".join(p_lines), 0.80, 1.08, sol_w - 0.50, 0.48, 22, c_black, "#000000", bold=False, max_y=7.12
+                )
+                place_figure_in_box(s_ext, sol_fig, 0.55 + sol_w + 0.22, 0.88, 12.23 - sol_w - 0.22, 6.34, c_white, c_bdr)
+            else:
+                add_card(s_ext, 0.55, 0.88, 12.23, 6.34, c_blue_bg, c_blue_bdr, 1.75)
+                draw_multiline_rich(
+                    s_ext, "\n".join(p_lines), 0.82, 1.08, 11.70, 0.52, 24, c_black, "#000000", bold=False, max_y=7.12
+                )
 
     out = io.BytesIO()
     prs.save(out)
@@ -959,6 +1028,13 @@ def build_docx(questions: list[dict], include_solutions: bool = True, exam_title
             else:
                 add_run_tnr(p_s, "(Tự luận)", bold=True)
 
+            if q.get("sol_figure_bytes"):
+                p_simg = doc.add_paragraph()
+                p_simg.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                p_simg.paragraph_format.space_before = DocxPt(2)
+                p_simg.paragraph_format.space_after = DocxPt(4)
+                p_simg.add_run().add_picture(io.BytesIO(q["sol_figure_bytes"]), width=DocxInches(3.0))
+
             sol_text = normalize_plain_text_and_math(q.get("solution", ""))
             for ln in sol_text.splitlines():
                 if ln.strip():
@@ -985,13 +1061,14 @@ if "questions" not in st.session_state:
             "answer": "",
             "solution": "Áp dụng hằng đẳng thức $A^2 - B^2 = (A - B)(A + B)$:\n$4x^2 - 1 = (2x)^2 - 1^2 = (2x - 1)(2x + 1)$.\nVậy đáp án đúng là A.",
             "figure_bytes": None,
+            "sol_figure_bytes": None,
         }
     ]
 
 # --- THANH BÊN (SIDEBAR): NHẬP / XUẤT BỘ ĐỀ JSON ---
 with st.sidebar:
     st.header("Lưu & Tái sử dụng Bộ đề (JSON)")
-    st.caption("Lưu trọn vẹn cả 4 dạng bài, công thức và ảnh đã cắt.")
+    st.caption("Lưu trọn vẹn cả 4 dạng bài, công thức, ảnh cắt gốc và hình vẽ lời giải.")
 
     json_str = export_questions_json(st.session_state.questions)
     st.download_button(
@@ -1024,7 +1101,7 @@ with st.sidebar:
 
 # --- GIAO DIỆN CHÍNH ---
 st.title("Trình tạo Slide (.pptx) & Đề Word (.docx) Bài Tập Toán")
-st.caption("Hỗ trợ: Trắc nghiệm • Đúng/Sai • Điền vào chỗ trống (...) • Tự luận | Tự động đọc Ảnh/PDF, dán Clipboard & cắt hình gốc")
+st.caption("Hỗ trợ: Trắc nghiệm • Đúng/Sai • Điền vào chỗ trống (...) • Tự luận | Tự động đọc Ảnh/PDF, dán Clipboard & vẽ hình giải")
 
 tab_ai, tab_manual, tab_crop = st.tabs([
     "1. Đọc đề từ Ảnh / PDF (Gemini AI)",
@@ -1067,7 +1144,7 @@ with tab_ai:
         ocr_mode = st.radio("Khi bóc tách xong:", ["Thay thế danh sách hiện tại", "Nối thêm vào cuối"], horizontal=True)
 
     if img_bytes_to_process is not None and st.button("Bóc tách toàn bộ bài tập & hình vẽ bằng AI", type="primary"):
-        with st.spinner("Đang nhận diện dạng bài, chuyển công thức LaTeX, cắt hình gốc và giải chi tiết..."):
+        with st.spinner("Đang nhận diện dạng bài, chuyển công thức LaTeX, vẽ hình học và giải chi tiết..."):
             try:
                 extracted = extract_quiz_with_gemini(img_bytes_to_process, mime_to_process, model_name=model_choice)
                 if ocr_mode == "Thay thế danh sách hiện tại":
@@ -1125,6 +1202,7 @@ with tab_manual:
             "answer": fill_ans.strip(),
             "solution": sol.strip(),
             "figure_bytes": None,
+            "sol_figure_bytes": None,
         })
         st.rerun()
 
@@ -1159,7 +1237,12 @@ st.caption("Bấm vào từng câu hỏi bên dưới để sửa nhanh đề b�
 
 for idx_q, item in enumerate(st.session_state.questions):
     q_t = item.get("type", "mcq")
-    badge_fig = " • 🖼 Có hình" if item.get("figure_bytes") else ""
+    badge_fig = ""
+    if item.get("figure_bytes"):
+        badge_fig += " • 🖼 Có hình đề"
+    if item.get("sol_figure_bytes"):
+        badge_fig += " • 📐 Có hình giải"
+
     if q_t == "mcq":
         summary = f"Đáp án: {LETTERS[item.get('correct_idx', 0)]}"
     elif q_t == "true_false":
@@ -1284,14 +1367,20 @@ for idx_q, item in enumerate(st.session_state.questions):
                     st.rerun()
 
             if item.get("figure_bytes"):
-                st.image(item["figure_bytes"], caption="Hình minh họa đang gắn", width=300)
+                st.image(item["figure_bytes"], caption="Hình gốc của đề bài", width=300)
+            if item.get("sol_figure_bytes"):
+                st.image(item["sol_figure_bytes"], caption="Hình học tự vẽ cho phần Hướng dẫn giải", width=300)
 
-            col_act1, col_act2, _ = st.columns([2, 2, 6])
+            col_act1, col_act2, col_act3 = st.columns([2, 2, 2])
             with col_act1:
-                if item.get("figure_bytes") and st.button("Gỡ hình ảnh", key=f"rm_fig_{idx_q}"):
+                if item.get("figure_bytes") and st.button("Gỡ hình đề", key=f"rm_fig_{idx_q}"):
                     st.session_state.questions[idx_q]["figure_bytes"] = None
                     st.rerun()
             with col_act2:
+                if item.get("sol_figure_bytes") and st.button("Gỡ hình giải", key=f"rm_sfig_{idx_q}"):
+                    st.session_state.questions[idx_q]["sol_figure_bytes"] = None
+                    st.rerun()
+            with col_act3:
                 if st.button("Xóa câu hỏi này", key=f"del_{idx_q}"):
                     st.session_state.questions.pop(idx_q)
                     st.rerun()
